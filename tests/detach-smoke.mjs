@@ -22,6 +22,8 @@ import { tmpdir } from 'node:os'
 import path from 'node:path'
 import { fileURLToPath, pathToFileURL } from 'node:url'
 
+import { createHost } from './support/plugin-host.mjs'
+
 const pluginRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..')
 
 let passed = 0
@@ -46,12 +48,20 @@ if (!coreRoot) {
 }
 process.env.DSH_PEER_ROOT = [coreRoot, process.env.DSH_PEER_ROOT].filter(Boolean).join(path.delimiter)
 
-const { HostConfigStore, workspacesOf } = await import(pathToFileURL(path.join(pluginRoot, 'lib/store.js')).href)
-const { RemoteFileSystem } = await import(pathToFileURL(path.join(pluginRoot, 'lib/remote-fs.js')).href)
-const { SshWorkspaceEngine } = await import(pathToFileURL(path.join(pluginRoot, 'lib/engine.js')).href)
-const { installRemoteShell } = await import(pathToFileURL(path.join(pluginRoot, 'lib/patch-shell.js')).href)
-const { RemoteTerminalRouter } = await import(pathToFileURL(path.join(pluginRoot, 'lib/patch-terminal.js')).href)
-const { formatRemotePath, isInsideAnyRemoteWorkspace } = await import(pathToFileURL(path.join(pluginRoot, 'lib/protocol.js')).href)
+// The plugin integration cases below instantiate a default host store.
+// Keep both its current and legacy paths away from the developer's profile.
+const isolatedHome = mkdtempSync(path.join(tmpdir(), 'dsh-detach-profile-'))
+process.env.DSH_HOME = isolatedHome
+process.env.HOME = isolatedHome
+process.env.USERPROFILE = isolatedHome
+process.once('exit', () => rmSync(isolatedHome, { recursive: true, force: true }))
+
+const { HostConfigStore, workspacesOf } = await import(pathToFileURL(path.join(pluginRoot, 'lib/hosts/store.js')).href)
+const { RemoteFileSystem } = await import(pathToFileURL(path.join(pluginRoot, 'lib/fs/remote-fs.js')).href)
+const { SshWorkspaceEngine } = await import(pathToFileURL(path.join(pluginRoot, 'lib/engine/engine.js')).href)
+const { installRemoteShell } = await import(pathToFileURL(path.join(pluginRoot, 'lib/patch/patch-shell.js')).href)
+const { RemoteTerminalRouter } = await import(pathToFileURL(path.join(pluginRoot, 'lib/patch/patch-terminal.js')).href)
+const { formatRemotePath, isInsideAnyRemoteWorkspace } = await import(pathToFileURL(path.join(pluginRoot, 'lib/core/protocol.js')).href)
 
 // ---------------------------------------------------------------------------
 // The store section
@@ -178,6 +188,49 @@ const { formatRemotePath, isInsideAnyRemoteWorkspace } = await import(pathToFile
 }
 
 // ---------------------------------------------------------------------------
+// A detached root nested inside a MOUNTED one is still served by the parent
+// ---------------------------------------------------------------------------
+// The ordinary case that broke: `/home/me/project` is mounted, and
+// `/home/me/project/plugin` was mounted too and then detached. The parent tree
+// lists the child directory, so a click must not answer "detached" — the path
+// is still served, by the parent root. The fence is about paths nothing serves.
+{
+  const engine = new SshWorkspaceEngine({})
+  engine.withSftp = async () => { throw new Error('reached SFTP') }
+  const router = new RemoteFileSystem({ engine })
+  // Production wires this in `attachFileSystem`; the fence reads it to ask which
+  // roots are still served.
+  engine.attachFileSystem(router)
+  const parent = formatRemotePath('alpha', '/home/dev/proj')
+  const nested = formatRemotePath('alpha', '/home/dev/proj/plugin')
+  router.addRoot('alpha', '/home/dev/proj')
+  router.addRoot('alpha', '/home/dev/proj/plugin')
+  router.disableRoot(nested)
+
+  check('the nested workspace is recorded as detached', router.listDisabled().includes(nested), JSON.stringify(router.listDisabled()))
+  check('...but the mounted parent root still serves it', !router.isDetached('alpha', '/home/dev/proj/plugin/x.js'), 'a detached child must not break the tree of the workspace that contains it')
+  check('...including the nested root itself', !router.isDetached('alpha', '/home/dev/proj/plugin'))
+  check('the detached root is not in the served set', !router.listRoots().includes(nested))
+
+  // The read must reach SFTP: the fake above throws, and WHICH layer answered is
+  // the whole assertion — a fence refusal would say "detached".
+  let reached = ''
+  try {
+    await router.readText({ targetKey: `${nested}/x.js`, displayPath: `${nested}/x.js` })
+  } catch (error) {
+    reached = error instanceof Error ? error.message : String(error)
+  }
+  check('a read inside the nested workspace reaches SFTP instead of the fence', reached === 'reached SFTP', reached)
+
+  // The reverse nesting: the child is mounted and the parent is detached. The
+  // path is served by the child, so it stays reachable; its siblings are not.
+  router.addRoot('alpha', '/home/dev/proj/plugin')
+  router.disableRoot(parent)
+  check('a mounted child survives its parent being detached', !router.isDetached('alpha', '/home/dev/proj/plugin/x.js'))
+  check('...while a sibling under the detached parent is still refused', router.isDetached('alpha', '/home/dev/proj/other/x.js'))
+}
+
+// ---------------------------------------------------------------------------
 // The command seams: shell, terminal, subprocess
 // ---------------------------------------------------------------------------
 {
@@ -189,7 +242,7 @@ const { formatRemotePath, isInsideAnyRemoteWorkspace } = await import(pathToFile
 
   // Installed through the documented seam, which is how DSH itself reaches it.
   const shellTarget = { execute: async () => { opened += 1; return {} } }
-  const shellRouter = installRemoteShell({ get: (name) => (name === 'shell' ? shellTarget : undefined) }, { engine })
+  const shellRouter = installRemoteShell(createHost({ services: { shell: shellTarget } }).ctx, { engine })
   check('installing the shell seam returns a router', shellRouter !== undefined)
   let shellRefused = false
   try {
@@ -249,7 +302,7 @@ const { formatRemotePath, isInsideAnyRemoteWorkspace } = await import(pathToFile
 // mounting it again, would have been impossible by construction. Both now go
 // through the raw connection, which this block pins.
 {
-  const { workspaceTools } = await import(pathToFileURL(path.join(pluginRoot, 'lib/tools.js')).href)
+  const { workspaceTools } = await import(pathToFileURL(path.join(pluginRoot, 'lib/surface/tools.js')).href)
   const engine = new SshWorkspaceEngine({})
   let rawProbes = 0
   let routerProbes = 0
@@ -283,6 +336,34 @@ const { formatRemotePath, isInsideAnyRemoteWorkspace } = await import(pathToFile
   check('enabling a detached workspace succeeds', enable.ok === true, JSON.stringify(enable))
 }
 
+// Enabling is not creating.
+//
+// The tool and the route share one rule: `enable` answers "serve this path
+// again". It must not call `createCanonical` when the registry no longer knows
+// the path — that turned one click on a stale detached row into a brand-new
+// workspace record nobody asked for (detach, delete the sessions, enable again).
+// The registry here HAS `createCanonical`, so only the rule itself can keep it
+// from running.
+{
+  const { workspaceTools } = await import(pathToFileURL(path.join(pluginRoot, 'lib/surface/tools.js')).href)
+  const engine = new SshWorkspaceEngine({})
+  engine.withSftp = async (_alias, fn) => await fn({ stat: (_path, cb) => cb(undefined, { isDirectory: () => true }) })
+  const router = new RemoteFileSystem({ engine })
+  let created = 0
+  const registry = {
+    list: () => [],
+    async createCanonical () { created += 1; return { id: 'ws-new', path: 'ssh://alpha/home/dev/proj', sessionIds: [] } },
+    async unarchiveSession () { throw new Error('there is no record to restore into') },
+  }
+  const tools = workspaceTools({ get: name => (name === 'workspaceRegistry' ? registry : undefined) }, engine, router, { list: () => [] }, { list: () => [] })
+  const enable = await tools.find(tool => tool.name === 'ssh_workspace_enable')
+    .execute({ workspacePath: 'ssh://alpha/home/dev/proj' }, {})
+  check('the tool enable serves a path the registry forgot', enable.ok === true, JSON.stringify(enable))
+  check('the tool enable creates no workspace record', created === 0, `createCanonical calls=${created}`)
+  check('...and reports the workspace as unregistered', enable.registered === false, JSON.stringify(enable))
+  check('...and claims no session was unarchived', enable.unarchived.length === 0, JSON.stringify(enable))
+}
+
 // The probe's FAILURE has to name what it probed.
 //
 // SFTP's own text for a missing path is "No such file": true and useless. The
@@ -294,7 +375,7 @@ const { formatRemotePath, isInsideAnyRemoteWorkspace } = await import(pathToFile
 // therefore never ran in CI: the message asserted there had never existed.
 // Pinned here, against a fake connection, so it runs everywhere.
 {
-  const { workspaceTools } = await import(pathToFileURL(path.join(pluginRoot, 'lib/tools.js')).href)
+  const { workspaceTools } = await import(pathToFileURL(path.join(pluginRoot, 'lib/surface/tools.js')).href)
   /** The error ssh2 reports for a path that is not there. */
   const missing = () => Object.assign(new Error('No such file'), { code: 2 })
 

@@ -31,6 +31,8 @@
 import path from 'node:path'
 import { fileURLToPath, pathToFileURL } from 'node:url'
 
+import { createHost } from './support/plugin-host.mjs'
+
 const pluginRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..')
 
 let passed = 0
@@ -60,9 +62,9 @@ const {
   relaxDefinition,
   installProjectionRelaxation,
   uninstallProjectionRelaxation,
-} = await import(pathToFileURL(path.join(pluginRoot, 'lib/patch-projection.js')).href)
+} = await import(pathToFileURL(path.join(pluginRoot, 'lib/patch/patch-projection.js')).href)
 
-const SSH_CWD = 'ssh://qiyk/home/qiyk/test'
+const SSH_CWD = 'ssh://dev/home/dev/test'
 const LOCAL_CWD = path.resolve(pluginRoot)
 const RELATIVE = 'relative/dir'
 
@@ -120,7 +122,7 @@ function directoryDefinition () {
   }
 }
 
-const ctxFor = (registry) => ({ get: (name) => name === 'sessionProjections' ? registry : undefined })
+const ctxFor = (registry) => createHost({ services: { sessionProjections: registry } }).ctx
 
 /**
  * Whether a schema ACCEPTS a value.
@@ -450,7 +452,7 @@ function rejects (schema, value) {
 //     reproduced without the real fs-shim (which would drag in the peers).
 // ---------------------------------------------------------------------------
 {
-  const { BRIDGE } = await import(pathToFileURL(path.join(pluginRoot, 'lib/path-binding.js')).href)
+  const { BRIDGE } = await import(pathToFileURL(path.join(pluginRoot, 'lib/patch/patch-projection.js')).href)
   const originalIsAbsolute = path.isAbsolute
   /** A predicate that accepts ssh://, like the one fs-shim installs. */
   const patchedIsAbsolute = (candidate) => typeof candidate === 'string'

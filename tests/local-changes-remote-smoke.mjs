@@ -13,7 +13,7 @@
  * not exist on this machine, failed, and the card was empty.
  *
  * The rule that admits a plain path is deliberately narrow (see
- * `resolvePlainRemoteRoute` in lib/patch-subprocess.js):
+ * `resolvePlainRemoteRoute` in lib/patch/patch-subprocess.js):
  *
  *   route a POSIX-absolute plain path to a remote host only when it lies under
  *   exactly one mounted remote root, that root's host is still usable, and the
@@ -38,6 +38,8 @@ import { existsSync, mkdirSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import path from 'node:path'
 import { fileURLToPath, pathToFileURL } from 'node:url'
+
+import { createHost } from './support/plugin-host.mjs'
 
 const pluginRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..')
 
@@ -65,7 +67,7 @@ function check (label, ok, detail) {
 
 let bridge
 try {
-  bridge = await import(pathToFileURL(path.join(pluginRoot, 'lib/patch-subprocess.js')).href)
+  bridge = await import(pathToFileURL(path.join(pluginRoot, 'lib/patch/patch-subprocess.js')).href)
 } catch (error) {
   console.log('\n=== local-changes-remote smoke ===\n')
   console.log(`  SKIP  the plugin's own dependencies are not resolvable here: ${error instanceof Error ? error.message : String(error)}`)
@@ -136,7 +138,7 @@ function harness (options = {}) {
       throw new Error('unexpected local spawn')
     },
   }
-  const ctx = { get: name => (name === 'subprocess' ? service : undefined), effect: (fn) => fn() }
+  const ctx = createHost({ services: { subprocess: service } }).ctx
   const logger = { info: () => {}, warn: (message) => warnings.push(message), debug: () => {} }
   const router = installRemoteSubprocess(ctx, { engine, logger: options.logger ?? logger })
   return { service, router, scripts, localCalls, warnings, diagnostics, record }
@@ -238,8 +240,77 @@ const ROOT = 'ssh://testhost/mnt/data/proj'
     roots: ['ssh://testhost/mnt/data/proj', 'ssh://testhost/mnt/data/proj/nested'],
     existsLocally: () => false,
   })
-  check('nested roots on one host are still two roots and stay ambiguous',
+  check('nested roots with no machine probe stay ambiguous (fail closed)',
     decision.kind === 'local' && decision.reason === PLAIN_ROUTE_REASONS.AMBIGUOUS_ROOT, JSON.stringify(decision))
+}
+
+{
+  // Two aliases to the SAME machine: a broad root and a workspace nested inside
+  // it are one world, and the deeper root names the directory the caller means.
+  // This is the `qiyk` + `test` layout (same user@host:port, two aliases).
+  const decision = resolvePlainRemoteRoute('/srv/app/sub/file.txt', {
+    roots: ['ssh://broad/srv', 'ssh://narrow/srv/app'],
+    existsLocally: () => false,
+    hostIdentity: (alias) => (alias === 'broad' || alias === 'narrow' ? 'dev@10.0.0.5:22' : undefined),
+  })
+  check('nested roots on one machine route through the deeper root',
+    decision.kind === 'remote' && decision.alias === 'narrow' && decision.remotePath === '/srv/app/sub/file.txt',
+    JSON.stringify(decision))
+  check('...and the verdict keeps the root that admitted it',
+    decision.root === 'ssh://narrow/srv/app', String(decision.root))
+}
+
+{
+  // The same machine does not make an unrelated nested root a match: a path the
+  // deeper root does not contain is still the broad root's business.
+  const decision = resolvePlainRemoteRoute('/srv/other/x', {
+    roots: ['ssh://broad/srv', 'ssh://narrow/srv/app'],
+    existsLocally: () => false,
+    hostIdentity: () => 'dev@10.0.0.5:22',
+  })
+  check('a path outside the nested root still routes through the broad one',
+    decision.kind === 'remote' && decision.alias === 'broad', JSON.stringify(decision))
+}
+
+{
+  const decision = resolvePlainRemoteRoute('/srv/app/sub/x', {
+    roots: ['ssh://broad/srv', 'ssh://narrow/srv/app'],
+    existsLocally: () => false,
+    hostIdentity: (alias) => (alias === 'broad' ? 'dev@10.0.0.5:22' : 'dev@10.0.0.6:22'),
+  })
+  check('two DIFFERENT machines sharing a path spelling stay ambiguous',
+    decision.kind === 'local' && decision.reason === PLAIN_ROUTE_REASONS.AMBIGUOUS_ROOT, JSON.stringify(decision))
+}
+
+{
+  const decision = resolvePlainRemoteRoute('/srv/app/sub/x', {
+    roots: ['ssh://broad/srv', 'ssh://narrow/srv/app'],
+    existsLocally: () => false,
+    hostIdentity: () => undefined,
+  })
+  check('a machine probe that cannot name an alias keeps the ambiguity',
+    decision.kind === 'local' && decision.reason === PLAIN_ROUTE_REASONS.AMBIGUOUS_ROOT, JSON.stringify(decision))
+}
+
+{
+  const decision = resolvePlainRemoteRoute('/srv/app/sub/x', {
+    roots: ['ssh://broad/srv', 'ssh://narrow/srv/app'],
+    existsLocally: () => false,
+    hostIdentity: () => { throw new Error('host store unreadable') },
+  })
+  check('a machine probe that throws is an ambiguity, not a preference',
+    decision.kind === 'local' && decision.reason === PLAIN_ROUTE_REASONS.AMBIGUOUS_ROOT, JSON.stringify(decision))
+}
+
+{
+  // Same machine, same directory, two spellings: nothing to choose between.
+  const decision = resolvePlainRemoteRoute('/srv/app/x', {
+    roots: ['ssh://broad/srv/app', 'ssh://narrow/srv/app'],
+    existsLocally: () => false,
+    hostIdentity: () => 'dev@10.0.0.5:22',
+  })
+  check('the same directory under two aliases of one machine is not an ambiguity',
+    decision.kind === 'remote' && decision.remotePath === '/srv/app/x', JSON.stringify(decision))
 }
 
 {
@@ -405,7 +476,7 @@ console.log('\n[sandbox wrapper]')
   // so the front token is the app exe, not `node`. Only identity with this
   // process's executable may recognise it: the same argv from a process that
   // is not that exe must stay unrecognised.
-  const DESKTOP = 'E:\\software\\DSH\\DeepSeek Harness.exe'
+  const DESKTOP = 'C:\\Program Files\\DSH\\DeepSeek Harness.exe'
   {
     const realExecPath = process.execPath
     process.execPath = DESKTOP
@@ -485,7 +556,7 @@ console.log('\n[sandbox wrapper]')
   // The Forge panel's real shape: the official change-request plugin confines
   // git, and the packaged Desktop fronts that confinement with its own exe.
   const h3 = harness({ roots: [ROOT], run: { output: ' M tracked.txt\n' } })
-  const desktopExecPath = 'E:\\software\\DSH\\DeepSeek Harness.exe'
+  const desktopExecPath = 'C:\\Program Files\\DSH\\DeepSeek Harness.exe'
   const realExecPath = process.execPath
   process.execPath = desktopExecPath
   try {
@@ -599,6 +670,49 @@ console.log('\n[path options]')
   } finally {
     rmSync(localDir, { recursive: true, force: true })
   }
+}
+
+{
+  // The `qiyk` + `test` shape: one machine, two aliases, a workspace nested in a
+  // broad root. The host store is the machine probe, so the bridge must route
+  // through the deeper root instead of keeping the local spawn.
+  const store = {
+    resolve: (alias) => {
+      if (alias === 'broad' || alias === 'narrow') {
+        return { alias, user: 'dev', host: '10.0.0.5', port: 22, auth: { kind: 'agent' } }
+      }
+      throw new Error(`unknown SSH host ${JSON.stringify(alias)}`)
+    },
+  }
+  const h = harness({ store, roots: ['ssh://broad/srv', 'ssh://narrow/srv/app'] })
+  const handle = h.service.spawn(gitSpec('/srv/app/sub', ['status', '--porcelain']))
+  await handle.done
+  check('a nested pair of aliases to one machine reaches the host, not the local spawn',
+    h.localCalls.length === 0 && h.scripts.length === 1, `local=${h.localCalls.length} remote=${h.scripts.length}`)
+  check('...and the command runs in the deeper root\'s world',
+    (h.scripts[0] ?? '').includes("cd '/srv/app/sub'"), h.scripts[0] ?? '')
+  check('...with no ambiguity recorded', ![...h.router.plainRoutes.values()].some(decision => decision.kind === 'local'),
+    JSON.stringify([...h.router.plainRoutes.values()]))
+}
+
+{
+  // The same bridge, two different machines: still the local spawn, still a
+  // diagnostic. The relaxation is about identity, not about preference.
+  const store = {
+    resolve: (alias) => ({
+      alias,
+      user: 'dev',
+      host: alias === 'a' ? '10.0.0.5' : '10.0.0.6',
+      port: 22,
+      auth: { kind: 'agent' },
+    }),
+  }
+  const h = harness({ store, roots: ['ssh://a/srv', 'ssh://b/srv/app'], localResult: 'local' })
+  const result = h.service.spawn(gitSpec('/srv/app/sub', ['status']))
+  check('two machines still keep the local behavior', result === 'local' && h.scripts.length === 0,
+    `result=${String(result)} remote=${h.scripts.length}`)
+  check('...and still say why', h.diagnostics.some(entry => /more than one mounted root/u.test(entry.message)),
+    JSON.stringify(h.diagnostics))
 }
 
 {
@@ -748,12 +862,17 @@ console.log('\n[content capture]')
 {
   let RemoteFileSystem
   try {
-    ;({ RemoteFileSystem } = await import(pathToFileURL(path.join(pluginRoot, 'lib/remote-fs.js')).href))
+    ;({ RemoteFileSystem } = await import(pathToFileURL(path.join(pluginRoot, 'lib/fs/remote-fs.js')).href))
   } catch (error) {
     console.log(`  SKIP  remote-fs.js is not resolvable here: ${error instanceof Error ? error.message : String(error)}`)
     RemoteFileSystem = undefined
   }
   if (RemoteFileSystem !== undefined) {
+    // The degradation is defined as "nothing learned yet", and the table is
+    // process-wide: earlier sections of this suite run remote commands and may
+    // have taught it. Start from the state this check is about.
+    const { resetCapturePaths } = await import(pathToFileURL(path.join(pluginRoot, 'lib/fs/capture-paths.js')).href)
+    resetCapturePaths()
     const engineEntries = []
     const engine = {
       diagnostics: {
@@ -833,7 +952,7 @@ process.exit(failures === 0 ? 0 : 1)
 
 /**
  * The live half: drive the real bridge against the configured host and run the
- * exact git call shapes documented in docs/remote-git-diagnosis.md.
+ * exact git call shapes the plain-path routing rule admits.
  *
  * Everything created is under the suite's own remote scratch directory and is
  * removed in a `finally`; the real repository is only ever READ.
@@ -855,9 +974,9 @@ async function runLive (hostAlias) {
   let RemoteFileSystem
   let shellQuote
   try {
-    ;({ HostStore } = await import('../lib/hosts.js'))
-    ;({ SshWorkspaceEngine, shellQuote } = await import('../lib/engine.js'))
-    ;({ RemoteFileSystem } = await import('../lib/remote-fs.js'))
+    ;({ HostStore } = await import('../lib/hosts/hosts.js'))
+    ;({ SshWorkspaceEngine, shellQuote } = await import('../lib/engine/engine.js'))
+    ;({ RemoteFileSystem } = await import('../lib/fs/remote-fs.js'))
   } catch (error) {
     console.log(`  SKIP  the plugin's live peers are not resolvable here: ${error instanceof Error ? error.message : String(error)}`)
     console.log('        set DSH_CORE_ROOT to an assembled node_modules tree')
@@ -901,7 +1020,7 @@ async function runLive (hostAlias) {
   }
 
   const service = { spawn: localExec }
-  const ctx = { get: name => (name === 'subprocess' ? service : undefined), effect: (fn) => fn() }
+  const ctx = createHost({ services: { subprocess: service } }).ctx
   installRemoteSubprocess(ctx, {
     engine,
     logger: { info: () => {}, warn: message => console.log(`  WARN  ${message}`), debug: () => {} },

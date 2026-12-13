@@ -3,7 +3,7 @@
  *
  * ## Why this suite lifts code out of the bundle
  *
- * `lib/client.js` is a single browser bundle with no build step: its parts are
+ * `lib/client/client.js` is a single browser bundle with no build step: its parts are
  * not importable modules. The queue's interesting half was therefore written as
  * a pure reducer — no clock, no DOM, no translation, no `fetch` — and this
  * suite slices that region out of the SHIPPED file and runs it. A retyped copy
@@ -21,14 +21,17 @@
  */
 
 import { createHash } from 'node:crypto'
-import { readFileSync } from 'node:fs'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
 
+import { clientPartSource, clientRegion, clientSource } from './support/client-source.mjs'
+
 const here = path.dirname(fileURLToPath(import.meta.url))
 const packageRoot = path.resolve(here, '..')
-const clientPath = path.join(packageRoot, 'lib', 'client.js')
-const source = readFileSync(clientPath, 'utf8')
+// The queue's state machine, runtime and panel span more than one file now
+// (the panel is a lazy chunk), and every assertion here is about the queue, not
+// about which file holds a function.
+const source = clientSource(packageRoot)
 
 const passes = []
 const failures = []
@@ -43,19 +46,28 @@ function check (name, condition, detail) {
 }
 
 const START = '// ---- queue state machine (pure: no clock, no DOM, no translation)'
-const END = '// ---- queue runtime (clock, workers, notices, subscriptions)'
+// The slice ends where the chunk publishes its surface, NOT at a `queue runtime`
+// marker: the runtime stayed in the main bundle, so the pure part now ends at the
+// edge of its own module.
+const END = '// The pure surface.'
 
 /**
- * Lift the reducer and its helpers out of the shipped bundle.
+ * Lift the reducer and its helpers out of the shipped chunk.
+ *
+ * Read from `client.queue.js` rather than from the concatenation: the point of
+ * this suite is to drive the REAL code users get, and the pure half now lives in
+ * exactly one file. Slicing it out of the bundle by markers stopped meaning
+ * anything the moment the bundle only kept a stub.
  *
  * @returns {object} the pure API, bound to no DOM and no clock.
  */
 function liftQueue () {
-  const start = source.indexOf(START)
-  if (start < 0) throw new Error('client.js no longer marks the pure queue state machine')
-  const end = source.indexOf(END, start)
-  if (end < 0) throw new Error('client.js no longer marks the queue runtime')
-  const body = source.slice(start, end)
+  const queuePart = clientPartSource(packageRoot, 'client.queue.js')
+  const start = queuePart.indexOf(START)
+  if (start < 0) throw new Error('client.queue.js no longer marks the pure queue state machine')
+  const end = queuePart.indexOf(END, start)
+  if (end < 0) throw new Error('client.queue.js no longer separates the machine from its exports')
+  const body = queuePart.slice(start, end)
   // eslint-disable-next-line no-new-func
   const factory = new Function(`
     ${body}
@@ -186,11 +198,20 @@ function idsIn (state, status) {
  */
 function liftQueueRuntime () {
   const runtimeAborts = []
-  const start = source.indexOf('// ---- queue runtime (clock, workers, notices, subscriptions)')
-  if (start < 0) throw new Error('client.js no longer marks the queue runtime')
-  const end = source.indexOf('// ---- uploads', start)
-  if (end < 0) throw new Error('client.js no longer separates the runtime from upload jobs')
-  const body = source.slice(start, end)
+  // The runtime still lives in the bundle, but it now calls into the kernel, so
+  // the region is resolved with its closure rather than sliced thin.
+  const body = clientRegion(packageRoot, {
+    start: '// ---- queue runtime (clock, workers, notices, subscriptions)',
+    end: '// ---- uploads',
+    // Everything the factory below takes as a parameter is a double here, so
+    // resolving it from the source would shadow the double — or, for the names
+    // that are stub `let`s in the bundle now, declare it twice.
+    exclude: [
+      'React', 'translate', 'formatBytes', 'transferNotice', 'queueReduce', 'transferQueueIsTerminal', 'postUploadChunk',
+      'document', 'window', 'fetch', 'File', 'Blob', 'crypto', 'createPortal', 'jsx', 'jsxs', 'Fragment',
+    ],
+  })
+  if (body === '') throw new Error('the queue runtime could not be resolved from the shipped parts')
   const pure = liftQueue()
   const notices = []
   const translate = (key, params = {}) => {
@@ -641,7 +662,7 @@ console.log('\n[chunked sender: progress and cancellation]')
     const transport = recordingFetch()
     const progress = []
     const { postFileInChunks } = bind(transport.fetchImpl)
-    const { parsed } = await postFileInChunks('qiyk', '/tmp/queue', file, { onProgress: (bytes) => progress.push(bytes) })
+    const { parsed } = await postFileInChunks('dev', '/tmp/queue', file, { onProgress: (bytes) => progress.push(bytes) })
     check('the sender splits a file into 2 MiB chunks',
       JSON.stringify(transport.calls.map(call => call.offset)) === JSON.stringify([0, 2 * 1024 * 1024, 4 * 1024 * 1024]),
       JSON.stringify(transport.calls.map(call => call.offset)))
@@ -663,7 +684,7 @@ console.log('\n[chunked sender: progress and cancellation]')
     const { postFileInChunks } = bind(transport.fetchImpl)
     let outcome
     try {
-      await postFileInChunks('qiyk', '/tmp/queue', file, {
+      await postFileInChunks('dev', '/tmp/queue', file, {
         isCancelled: () => transport.calls.filter(call => call.abort !== true).length >= 1,
       })
       outcome = 'resolved'
@@ -685,7 +706,7 @@ console.log('\n[chunked sender: progress and cancellation]')
     // sent, because "nothing was staged" is the server's state to explain.
     const transport = recordingFetch()
     const { postFileInChunks } = bind(transport.fetchImpl)
-    await postFileInChunks('qiyk', '/tmp/queue', makeFile(10), { isCancelled: () => true }).catch(() => {})
+    await postFileInChunks('dev', '/tmp/queue', makeFile(10), { isCancelled: () => true }).catch(() => {})
     check('a cancel before the first chunk sends only the abort',
       transport.calls.length === 1 && transport.calls[0].abort === true,
       JSON.stringify(transport.calls.map(call => [call.offset, call.abort])))
@@ -694,7 +715,7 @@ console.log('\n[chunked sender: progress and cancellation]')
   {
     const transport = recordingFetch()
     const { postFileInChunks } = bind(transport.fetchImpl)
-    await postFileInChunks('qiyk', '/tmp/queue', makeFile(0), {})
+    await postFileInChunks('dev', '/tmp/queue', makeFile(0), {})
     check('a zero-byte file still sends exactly one final chunk',
       transport.calls.length === 1 && transport.calls[0].final === true && transport.calls[0].data === '',
       JSON.stringify(transport.calls))
@@ -712,7 +733,7 @@ console.log('\n[chunked sender: progress and cancellation]')
       }
     })
     const { postFileInChunks } = bind(transport.fetchImpl)
-    await postFileInChunks('qiyk', '/tmp/queue', makeFile(1024), {}).catch(() => {})
+    await postFileInChunks('dev', '/tmp/queue', makeFile(1024), {}).catch(() => {})
     check('a final-chunk transport death is not replayed',
       transport.calls.filter(call => call.final === true).length === 1,
       JSON.stringify(transport.calls.map(call => call.final)))
@@ -732,7 +753,7 @@ console.log('\n[chunked sender: progress and cancellation]')
       : { ok: true, bytes: request.offset + (request.data === '' ? 0 : Buffer.from(request.data, 'base64').length) })
     const { postFileInChunks } = bind(transport.fetchImpl)
     const progress = []
-    const result = await postFileInChunks('qiyk', '/tmp/queue', file, {
+    const result = await postFileInChunks('dev', '/tmp/queue', file, {
       uploadId: 'c'.repeat(32),
       identity: `${file.size}:123`,
       attempt: 1,
@@ -768,7 +789,7 @@ console.log('\n[chunked sender: progress and cancellation]')
       ? { ok: true, bytes: 1024, offset: 0, resume: false, discarded: true, reason }
       : { ok: true, bytes: request.offset + (request.data === '' ? 0 : Buffer.from(request.data, 'base64').length) })
     const { postFileInChunks } = bind(transport.fetchImpl)
-    const result = await postFileInChunks('qiyk', '/tmp/queue', file, {
+    const result = await postFileInChunks('dev', '/tmp/queue', file, {
       uploadId: 'd'.repeat(32),
       identity: `${file.size}:123`,
       attempt: 1,
@@ -802,7 +823,7 @@ console.log('\n[chunked sender: progress and cancellation]')
       })
     }
     const { postFileInChunks } = bind(fetchImpl)
-    const promise = postFileInChunks('qiyk', '/tmp/queue', file, {
+    const promise = postFileInChunks('dev', '/tmp/queue', file, {
       uploadId: 'e'.repeat(32),
       identity: `${file.size}:123`,
       isPaused: () => paused,
@@ -1138,6 +1159,29 @@ console.log('\n[pause wiring in the shipped bundle]')
     'a handle/anchor download would ignore the pause button')
 }
 
+console.log('\n[queue presentation]')
+{
+  // A bar under queued/failed rows has no fraction to show and an empty track
+  // reads as "stuck at 0%" — the same grey line the archive sweep exists to avoid.
+  check('a progress rule appears only where a fraction exists',
+    /const showBar = item\.status === 'running' \|\| item\.status === 'paused' \|\| item\.status === 'pausing' \|\| item\.status === 'done'/u.test(source) &&
+      /showBar && jsx\('div', \{/u.test(source),
+    'queued and failed rows drew an empty track under their name')
+
+  check('the footer warning is prose, not the listing\'s mono meta',
+    /className: 'sshwsp-queue-hint'/u.test(source) &&
+      !/className: 'sshwsp-entry-meta', children: t\('queue\.refreshNote'\)/u.test(source) &&
+      /\.sshwsp-queue-hint \{[^}]*color: var\(--sshwsp-muted\)/u.test(source),
+    'mono + 11px made the only warning in the panel its smallest text')
+
+  check('a failed row is not washed in danger',
+    !/\.sshwsp-queuerow-failed \{[^}]*background/u.test(source),
+    'the red sentence and the retry button already say it, and a wash behind every failure turns the queue into an alarm')
+
+  check('the panel closes with the same glyph as the dialogs',
+    /t\('queue\.title'\)/.test(source) && /React\.createElement\(CloseIcon, \{ size: 14 \}\)/u.test(source),
+    'a text × next to 14px svg closes elsewhere')
+}
 if (failures.length > 0) {
   console.log('\nfailures:')
   for (const failure of failures) console.log(`  - ${failure}`)

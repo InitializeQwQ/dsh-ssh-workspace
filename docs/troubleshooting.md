@@ -4,18 +4,19 @@
 
 ## 常见错误语义
 
-文件工具在远端工作区报错时，错误码来自 `FsError`，与本地后端的语义对齐（`lib/remote-fs.js`）：
+文件工具在远端工作区报错时，错误码来自 `FsError`，与本地后端的语义对齐（`lib/fs/remote-fs.js`）：
 
 | 错误码 | 含义 | 常见触发 |
 | --- | --- | --- |
 | `FS_OUTSIDE_WORKSPACE` | 写入越出已挂载的远端工作区 | 目标路径既不在任何已挂载根之下、也不在该主机 `/tmp` 之下——例如向未挂载的 `ssh://` 路径写文件；先 `ssh_workspace_mount`。写入 / 删除前还会对目标父目录做一次服务器 `realpath` 裁决，**经符号链接的真实落点越界同样被拒**。`ssh_workspace_transfer` 的上传与浏览器面板的上传走同一对判定，且在发出任何字节之前判定 |
 | `FS_SANDBOX_DENIED` | 本机沙箱模式不允许写入 | 会话处于 **`read-only`** 时对远端文件 write / edit。远端目标不会经过本机的 `SandboxedFileSystem.checkedTarget`，所以这条判定由插件自己补上，文案与本地一致。`workspace-write` 要求目标在**会话自己的**工作区之内（远端会话的 root 就是那个 `ssh://` 拼写，可直接比较）或该主机的 `/tmp` 之下；两者之外的目标同样返回此码，文案会点名会话工作区。**三个被认可的模式之外的任意模式字符串**（未来新增的名字、fold 损坏出的值）也返回此码，与本地一致——本地对读不懂的模式一律拒；那时的文案会列出被认可的三个模式，**不会**谎称这是你选的「仅可查看」。**策略解析失败同样返回此码**，但那时的文案会说明是接线问题而非你选的模式——切换模式不会有用 |
 | `FS_NOT_FOUND` | 远端目标不存在 | 路径拼写错误、目录已被删除；也用于"不是合法远端路径"的输入 |
-| `FS_PERMISSION_DENIED` | 远端账号权限不足 | SFTP 返回 Permission denied；挂载前可先从面板连接主机，再检查目标目录的权限。**工作区被停用时也返回此码**，文案带 `the remote workspace is detached` |
+| `FS_PERMISSION_DENIED` | 远端账号权限不足 | SFTP 返回 Permission denied；挂载前可先用面板「测试连接」+ 目录浏览确认可写。**工作区被停用时也返回此码**，文案带 `the remote workspace is detached` |
 | `FS_STALE_VERSION` / `FS_NOT_OBSERVED` | 并发修改 / 未读先写 | 读过后文件被改动再写回；或直接覆盖一个从未读过的既有文件（先 read 再 write） |
 | `FS_AMBIGUOUS_EDIT` / `FS_EDIT_NOT_FOUND` | `edit` 的 `old_string` 匹配不唯一 / 未命中 | 提供更精确的 `old_string` 或 `replace_all: true`；未命中时先重新 read 确认内容 |
-| `FS_NOT_TEXT` | 二进制或非法 UTF-8 | 读 / 编辑二进制文件被拒；改用 `ssh_workspace_exec` 配合远端命令处理 |
+| `FS_NOT_TEXT` | 既不是 UTF-8 也不是 GB18030 的字节（或含 NUL 且不像 UTF-16） | 读 / 编辑二进制文件被拒；改用 `ssh_workspace_exec` 配合远端命令处理。带 BOM 的 UTF-16 与 GB18030 文件是**可以读**的，所以撞到这个码说明连两种解码都失败 |
 | `FS_TOO_LARGE` | 超过读取上限 | 文件过大，用远端命令查看而非整读 |
+| `FS_TOO_MANY` | 同时监视的远端目标已达上限（64） | 每一棵同时展开的目录树都占一条轮询 / 一个 `inotifywait` 通道并保持连接。关掉不再看的工作区或目录即可腾出槽位——这是并发上限，不是额度，关一个就能再开一个 |
 | `FS_NOT_REGULAR_FILE` / `FS_NOT_DIRECTORY` | 目标类型不符 | 对目录 read、对文件 listDir 等 |
 | `FS_ABORTED` | 操作被中止 | 调用方 signal 被 abort（用户取消、超时、会话关闭）；不是故障，重试即可 |
 | `FS_IO_ERROR` | 其它 SFTP 失败 | SFTP 服务端报错、连接中断等 |
@@ -26,7 +27,7 @@
 
 ```
 sandbox-local: windows-acl workspace and temp directory resolution failed: Error: ENOENT:
-no such file or directory, realpath 'C:\Users\…\ssh:\qiyk\home\qiyk\test\dsh-ssh-workspace'.
+no such file or directory, realpath 'C:\Users\…\ssh:\dev\home\dev\test\dsh-ssh-workspace'.
 The command did not run; check that the current user can change permissions on the workspace and
 temp directories, or run with danger-full-access.
 ```
@@ -39,7 +40,7 @@ Windows 把它当驱动器相对路径拼到进程 cwd 上，自然 ENOENT。这
 `session.header.cwd` 的 `ssh://` 拼写，而 `ctx.sandbox.confine()` 在本插件接管
 `ctx.subprocess` / `ctx.shell` **之前**就跑了，把那个拼写当主机路径 realpath。
 
-**0.3.5 起由 `lib/patch-sandbox.js` 修掉**：交接给沙箱提供方之前，把 policy 里的
+**0.3.5 起由 `lib/patch/patch-sandbox.js` 修掉**：交接给沙箱提供方之前，把 policy 里的
 远端根换成一个真实存在的本机替身目录，其余字段（模式、会话 id）原样带过。
 如果你在更新的宿主上仍然看到这句话，说明插件的这个补丁没装上——查
 `ssh_workspace_status` 与启动日志里有没有
@@ -48,21 +49,70 @@ Windows 把它当驱动器相对路径拼到进程 cwd 上，自然 ENOENT。这
 临时绕过：把会话切到 `danger-full-access`（该模式下 `confine()` 直接返回原 argv，
 不碰 realpath），或改用 `ssh_workspace_exec`（它不经过本机沙箱）。
 
+### 新建会话失败：`failed to ensure project directory "ssh://…"`
+
+宿主在创建会话前会 `mkdir` 一次会话的 cwd。当那个 cwd 是 `ssh://<别名>/<远端路径>` 时，
+这次 `mkdir` 必须由插件的 `node:fs` 桥接到 SFTP；桥没装，调用就落在本机，Windows 把
+`ssh://…` 当相对路径拼到进程 cwd（通常是 `…\.dsh\profiles\<profile>`）上：
+
+```
+新建会话失败: gateway/internal: failed to create session: Error: failed to ensure project directory
+"ssh://test/home/me/proj": Error: ENOENT: no such file or directory, mkdir
+'C:\Users\…\.dsh\profiles\desktop\ssh:\test\home\me\proj'
+```
+
+判据就是 `mkdir '…\ssh:\…'` 这个拼写——它**不是**工作区不存在，也不是权限问题。
+先看 `ssh_workspace_status` 的 `seams`：`PATCH-fs` 必须是 `installed`（`detail` 是
+`shape ok:` 或 `shape unverified:`）。是 `failed` 就按上一节读 `detail`；一条都没有说明
+插件在这个进程里没激活。修复后需要重启 DSH（内建桥在激活时装，运行中不会自动补）。
+
+另一种同样报这句话、但原因不同的情形：工作区指向的主机别名已经不存在了
+（`dsh-ssh.json` 的 `hosts` 与 `~/.ssh/config` 都查不到）。这时桥是好的，`mkdir` 会以
+「未知主机」失败——在面板里重新添加该主机，或删掉这条工作区记录。判据：`ssh_workspace_hosts`
+里没有那个别名，但侧栏仍有 `ssh://<别名>/…` 那一行。
+
+### 状态里出现 `SEAM NOT INSTALLED: PATCH-…`
+
+`ssh_workspace_status`（以及面板 status、诊断报告）里有一条
+`SEAM NOT INSTALLED: PATCH-fs — shape mismatch: …`，意思是**这一项能力被主动放弃了**，
+插件其余部分照常工作。这不是「没找到服务」——那种情况记的是 `absent`，不报问题。
+
+看 `detail` 的开头：
+
+- `shape mismatch:` —— 服务在、方法也在，但它读的参数不再是插件传的那个位置
+  （例如 `ctx.fs.writeText` 的第 5 个参数不再是 sandbox policy）。这是**宿主形状变了**，
+  插件的写入 / 沙箱 / 终端围栏会失去依据，所以宁可不上也不假装上了。升级插件（或把
+  `@deepseek-ai/*` 降到 `peerDependencies` 支持的范围）才是修复；改配置没有用。
+- `shape unverified:` —— 这次装上了，但形状**读不满**（宿主把方法包成 Proxy，源码答案只有
+  `[native code]`，`.length` 只是一个下界）。它**不是**报错：接缝照常工作，`detail` 里写明
+  哪些键没能证伪。真宿主上这是常态（Cordis 的 traceable Proxy），所以看到这行不必处理；
+  真正要看的是有没有 `failed`。
+
+`unprobeable` 不会再把接缝关掉。曾经的规则是「探不动也算失败」，结果在真宿主上 7 个接缝
+全部 `failed`，`node:fs` 桥没装，新建远端会话直接报
+`failed to ensure project directory "ssh://…"`。
+
+降级范围与每一项 `PATCH-*` 一一对应：`PATCH-fs` 掉了 = 远端文件不走 `ctx.fs`；
+`PATCH-sandbox` 掉了 = 远端会话里本机命令会被沙箱当成本机路径拒绝；
+`PATCH-subprocess` / `PATCH-shell` / `PATCH-terminal` 掉了 = 那些入口仍按本机路径处理。
+`ssh_workspace_exec` 与持久 shell 不经这些接缝，通常仍可用。
+
 ### 一整个工作区都在报错？先看它是不是被停用了
 
 `ssh_workspace_unmount`（以及面板里的卸载）默认是 **`detach` 模式**：工作区记录和会话都保留，
 但该路径下的**一切**操作都会被拒绝——读写、列目录、变更监视、执行命令、开终端、glob / grep / git、传输，
 无一例外。这是停用造成的，**不是远端文件不存在**。
 
-判据是错误文案里带 `the remote workspace is detached`：
+判据是错误文案里带 `the remote workspace is detached`（**只有在没有别的根服务这条路径时才会出现**：
+父目录已挂载、子目录被单独停用的嵌套情形照常可读，那不是故障）：
 
 ```
 cannot access "ssh://myserver/home/user/project/src/app.ts": the remote workspace is detached
-(re-enable it with ssh_workspace_enable)
+(re-enable it in the panel or with ssh_workspace_enable)
 ```
 
-可用 `ssh_workspace_enable` 重新挂载（默认同时把归档的会话恢复出来）。
-只有 SSH 连接本身（`test`、目录浏览、端口转发）不受停用影响，所以 SSH 连通后仍需启用工作区才能使用工作区文件操作：
+恢复方式：面板点该行的「启用」，或调 `ssh_workspace_enable`（默认同时把归档的会话恢复出来）。
+只有 SSH 连接本身（`test`、目录浏览、端口转发）不受停用影响——这也是为什么「测试连接」还能成功却什么都读写不了：
 连接活着，围栏关着。代码是 `FS_PERMISSION_DENIED`（不是 `FS_SANDBOX_DENIED`）：停用不是沙箱策略，
 升权也解不开一个被关掉的工作区。
 
@@ -87,7 +137,7 @@ danger-full-access」。读（`read` / `glob` / `grep`）不受影响。
 | `[sandbox: … under read-only mode]` | 会话模式是仅可查看 | 切到 `workspace-write` / `danger-full-access`，或对单次调用升权 |
 | `cannot run a remote command …: the session sandbox mode is "read-only"` | 同上，但目标是命令而非文件 | 切换会话模式；升级对这条不起作用，插件工具没有 `sandbox_permissions` 字段 |
 | `FS_OUTSIDE_WORKSPACE` + `outside every mounted remote workspace` | 目标不在任何已挂载根下（也不在该主机 `/tmp` 下） | 先 `ssh_workspace_mount`；**升权没有用**，模式再宽也不会让目录变成已挂载 |
-| `FS_PERMISSION_DENIED` + `the remote workspace is detached` | 工作区被停用 | `ssh_workspace_enable` |
+| `FS_PERMISSION_DENIED` + `the remote workspace is detached` | 工作区被停用 | 面板「启用」或 `ssh_workspace_enable` |
 
 > 这三种失败过去都返回 `FS_SANDBOX_DENIED`，而宿主的工具层会把该码改写成
 > `[sandbox: file access denied under <mode> mode]` 加一句「可升权重试」。于是围栏外写文件会得到
@@ -112,7 +162,7 @@ const directorySchema = z.string().min(1).refine(isAbsolute).nullable()
 
 `refine(isAbsolute)` 传给 zod 的是**函数值**——模块 `import { isAbsolute } from "node:path"` 在服务构造那一刻持有的那个函数。插件随后替换 `node:path.isAbsolute` 并调用 `syncBuiltinESMExports()`，那只能让**读取绑定**的调用方（会话头校验、`fs-local` 等）看到补丁；已经被当作值捕获的 schema 仍在调用原始 `isAbsolute`，对 `ssh://host/path` 返回 `false`，于是校验失败。
 
-插件的加载顺序永远晚于 `working-directory`（它在 roster 里排在前面），也**不应该**去改部署自带的 bundle，所以修复放在插件侧：`lib/patch-projection.js` 把该单元已注册的 `stateSchema` / `wire.viewSchema` 换成一个惰性判定（`ssh://` 直接放行，其余仍走原 schema）。这条判定覆盖了 `restore` / `viewCheckpoint` / `snapshot` / `cachedSnapshot` / `hydrate` 与变更推送全部读路径。
+插件的加载顺序永远晚于 `working-directory`（它在 roster 里排在前面），也**不应该**去改部署自带的 bundle，所以修复放在插件侧：`lib/patch/patch-projection.js` 把该单元已注册的 `stateSchema` / `wire.viewSchema` 换成一个惰性判定（`ssh://` 直接放行，其余仍走原 schema）。这条判定覆盖了 `restore` / `viewCheckpoint` / `snapshot` / `cachedSnapshot` / `hydrate` 与变更推送全部读路径。
 
 放宽的范围只有 `ssh://` 这一个形态：相对路径、空字符串照旧被拒，`null` 照旧通过，其它投影单元完全不动。
 
@@ -206,8 +256,9 @@ cannot read "ssh://myserver/Users/me/.dsh/attachments/v1/files/…": not found
 | dsh-ops 的 `inspect_local_file` / `read_files` / `glob` / `grep` | `EXECUTOR_UNAVAILABLE: … only git and ripgrep (rg) are supported over the remote subprocess bridge` |
 | 带 `workdir` 的 `ops_bash` | `invalid workdir: must be an existing directory` |
 
-**为什么**：dsh-ops 把会话 cwd 原样交给本机的 `dsh-ops-worker.exe`（`lib/execution/files.js`
-的 `exchange(subprocess, { argv, cwd, … })`），而 `lib/patch-subprocess.js:223`
+**为什么**：dsh-ops 把会话 cwd 原样交给本机的 `dsh-ops-worker.exe`（dsh-ops 包内部的
+`lib/execution/files.js` 的 `exchange(subprocess, { argv, cwd, … })`，不是本插件的文件），而
+`lib/patch/patch-subprocess.js:245` 的 `remoteCommandFor()`（按函数名找，行号会漂）
 的远端桥只放行 `git` 与 `rg`。worker 是本地 Windows 可执行文件，它的
 `Path::new(root).is_absolute()` + `canonicalize` 也消化不了 `ssh://` 拼写——**这不是拼写
 问题，是「本地进程 + 远端根」的结构性错配**，且它不走 `ctx.fs`，所以直通管不到。
@@ -256,7 +307,7 @@ fail closed。**自救**：用显式前缀拼出真实大小写，`local:/Volume
 `unwrapSandboxArgv` 以前只认 `node*` / POSIX launcher，于是这条命令没被剥掉包装、
 直接碍在白名单上（白名单只开放 `git` / `rg`，而 `argv[0]` 是桌面应用）。
 
-**修复**：`lib/patch-subprocess.js` 的前缀识别多了第三种真实形状——与本进程
+**修复**：`lib/patch/patch-subprocess.js` 的前缀识别多了第三种真实形状——与本进程
 `process.execPath` **同名同身份**的打包可执行文件（另加 `electron` / `electron.exe` 用于未打包
 的 Electron 开发版）。识别的边界不变：**必须在 `--` 之前看到沙箱命名空间**才当包装。
 因此用户自己的 `git -- status`、`node script.js -- git …` 不会被误剥，名字取巧的
@@ -269,6 +320,38 @@ worker 的 `[<本机可执行文件>, <bootstrap>]` 前面没有沙箱命名空�
 > 服务端改动（`lib/`），**必须重启 DSH**；刷新页面不会加载新的桥代码。重启后回到工作区，
 「变更请求」面板应当恢复。
 
+## 远端工作区里改了文件，「变更请求」面板一条都没有
+
+**现象**：在远端 git 目录里新增或修改了文件，文件确实在主机上（`git status` 能看到），
+但「变更请求」面板上下两半都空。`ssh_workspace_status` 的事件里有一条 `degraded`：
+
+```
+ssh-workspace: not routing plain path "/home/me/proj" to a remote host — it is under more than
+one mounted root (ssh://a/home/me/proj, ssh://b/home/me); keeping the local subprocess behavior
+```
+
+**根因**：面板算变更靠 `git`（`ctx.subprocess`），cwd 是**普通远端路径**（`/home/me/proj`）。
+普通路径没有主机信息，插件只能拿已挂载根去匹配；两个根都包含它时就无法判断是哪台机器的
+`/home/me/proj`，于是按设计保留本地行为——`git` 在 Windows 上对着一个 POSIX 路径跑，拿不到
+仓库，面板只剩空列表。常见的来源是**同一台机器挂了两次**：一个宽根（`…/test`）加一个嵌在
+里面的工作区（`…/test/dsh-ssh-workspace`），却用了两个别名。
+
+**修复**：多根不再一律算歧义。候选根各自经宿主 store 解析成 `user@host:port`，**全部一致**
+时按最长前缀取最深的那条根（同一个世界，没有可猜的东西）；任何一条解析不出来、或地址不同，
+仍旧保留旧行为。
+
+**仍会保持本地的情况**（有意）：真的是两台不同机器共享同一个路径拼写。这时没有安全的答案，
+所以不显示比串机器好——把其中一台的目录改个名，或去掉一个挂载。
+
+**自查**：
+
+1. `ssh_workspace_status` 的 `events` 里还有没有 `not routing plain path … more than one mounted root`；
+2. `ssh_workspace_hosts` 看那两个别名的 `address` 是否相同（`user@host:port` 一致才会被当成同一台）；
+3. 面板显示的是**整棵工作树快照**（临时 index 上 `git add --all` → `write-tree` → `diff-tree`），
+   所以 `??` 未跟踪文件本来就会出现——「列表为空」不是「只有新文件」的意思。
+
+> 服务端改动（`lib/`），**必须重启 DSH** 才生效。
+
 ## `run_code` / PTC 报 `cannot run "…DeepSeek Harness.exe" with a remote cwd`
 
 `ops-ptc` 这类「程序化工具调用」预设不直接调用工具，而是让模型写一段 TypeScript 交给宿主的
@@ -278,10 +361,10 @@ Node worker 执行。worker 是**本机进程**（打包版里它就是 `DeepSee
 1. `ctx.subprocess.spawn` 的远端桥按白名单只放行 `git` / `rg`，宿主可执行文件被拒绝——工具结果
    里看到的就是这句 `cannot run "…DeepSeek Harness.exe" with a remote cwd`；
 2. **即便放行也跑不成**：每次求值宿主都会把 `spec.cwd` 经控制通道发给子进程并
-   `process.chdir(cwd)`；Windows 把 `ssh://qiyk/…` 当相对路径（`<cwd>\ssh:\qiyk\…`），而文件名
+   `process.chdir(cwd)`；Windows 把 `ssh://dev/…` 当相对路径（`<cwd>\ssh:\dev\…`），而文件名
    里不允许 `:`，程序会以 chdir 的 ENOENT 结束。
 
-修复点是 `ctx.ptcRuntime.resolve()` 返回的 `spec.cwd`：`lib/patch-ptc.js` 把它换成本机替身目录
+修复点是 `ctx.ptcRuntime.resolve()` 返回的 `spec.cwd`：`lib/patch/patch-ptc.js` 把它换成本机替身目录
 （与沙箱那层是同一个替身根），spawn 与每次求值前的 chdir 一起修好。程序里**调用的工具仍
 在远端执行**——工具拿的是会话的远端目录，不是 worker 的 cwd。
 
@@ -350,7 +433,7 @@ worker 的 bootstrap 在宿主包里，远端主机既没有它、也不一定�
 `degraded` 非空、`pending` 记 0 而不是虚报）。前两种可以先 `ssh_workspace_enable` 恢复工作区、
 确认远端目录存在后重启 DSH 再试一次。
 
-> 同样是服务端改动（`lib/ownership.js`）。**重新启用插件不必再重启一次**：补偿每次激活都先无条件
+> 同样是服务端改动（`lib/surface/ownership.js`）。**重新启用插件不必再重启一次**：补偿每次激活都先无条件
 > 重建一次宿主会话索引（结果写在 `ownership.indexRebuilt`，正常是 `reindexed`），重建后回读记账即算
 > 恢复。只有重建被判为 `unsupported`（宿主换了这几个方法名）或 `failed: …` 时，才需要**重启 DSH**。
 > 刷新页面**不会**重跑补偿（它只重跑浏览器那一半的 catch-up，而 catch-up 读的是补偿已经写下的结果）。
@@ -359,7 +442,7 @@ worker 的 bootstrap 在宿主包里，远端主机既没有它、也不一定�
 
 ## 连接问题
 
-**先看诊断历史**：环形缓冲的**容量是 40 条**（`lib/diagnostics.js` 的 `CAPACITY`），
+**先看诊断历史**：环形缓冲的**容量是 40 条**（`lib/core/diagnostics.js` 的 `CAPACITY`），
 但每个导出面只取最新的一部分：`ssh_workspace_status` 的 `events` 字段是 10 条，
 面板 `/status` 路由、`diagnosticsText` 与「诊断报告」都是 20 条。容量与导出条数是两回事，
 别把它们当成同一个数。它通常是「刚才发生了什么」最快的答案：一条 `disconnect`
@@ -376,29 +459,20 @@ exporter，`debug` 又被默认级别丢弃），见 [development.md](./developm
 
 ### 断线之后没有反应？
 
-连接掉线后会自动在后台重试，面板上那张主机卡片显示**红点 + `连接失败`**，旁边是
-`重连中（第 N 次，M 秒后）`。不需要点任何按钮——笔记本合盖、Wi-Fi 切换、VPN 重连之后
-回到界面，等几秒就该恢复。
+连接掉线后会自动在后台重试，面板上那张主机卡片显示 `重连中（第 N 次，M 秒后）`。
+不需要点任何按钮——笔记本合盖、Wi-Fi 切换、VPN 重连之后回到界面，等几秒就该恢复。
 
 | 看到什么 | 含义 | 该做什么 |
 | --- | --- | --- |
-| 红点 + `连接失败` + `重连中（第 N 次，M 秒后）` | 上一次尝试失败了，后台循环正在等待下一轮 | 不用动；急的话从「⋯」菜单选择「重新连接」跳过等待 |
-| 红点 + `连接失败` + `重连中（第 N 次）` | 一次尝试正在进行（握手最长 15 秒） | 等这一轮结束 |
-| 红点 + `连接失败` + 红字原因，没有重试文案 | 已放弃：不可恢复的配置问题（别名不存在、私钥读不到、主机密钥不匹配），或这个主机已经没有消费者了；也可能是**添加后自动连接**的那一次尝试失败（fatal 错误不会武装重试） | 按红字修配置，再选择「重新连接」 |
-| `未连接`（灰点） | **开关是关的**（此时失败 / 重试一律不显示），或从没连过，或刚被主动断开（失败记录会随断开一起清掉） | 打开开关；或选择「重新连接」，或打开该主机下的工作区 |
-
-**重启 DSH 后哪些主机会自己连上？** 只有**打开过连接开关**的：打开开关会把别名写进
-`dsh-ssh.json` 的 `autoConnect`，插件启动时按它串行重连；**新添加的主机保存时就已经打开
-开关**，所以也在其中——只有从没打开过开关的主机（手写进 store，或本版之前添加的）不会被
-拨号。如果重启后某台主机仍是断开状态：
-确认它上一次是「断开」而不是仅仅没连上（断开就取消了意图）、确认 `dsh-ssh.json` 里
-`autoConnect` 有它、以及它是否在启动时不可达（失败会进诊断环并交给后台重连；配置级错误
-如未知别名 / 主机密钥不匹配会停在红点 + `连接失败`，不再重试）。把开关打开一次即可重新登记。
+| `重连中（第 N 次，M 秒后）` | 后台循环在跑 | 不用动；急的话点「立即重连」跳过等待 |
+| `重连中（第 N 次）` | 一次尝试正在进行（握手最长 15 秒） | 等这一轮结束 |
+| `重连已停止` + 红字原因 | 已放弃：不可恢复的配置问题（别名不存在、私钥读不到、主机密钥不匹配），或这个主机已经没有消费者了 | 按红字修配置，再点「立即重连」 |
+| `已断开` | 有连接记录但没人在重试——通常是主动断开，或该主机没有被任何东西使用 | 点「立即重连」，或打开该主机下的工作区 |
 
 两条刻意的设计，看到时不要当成 bug：
 
 - **没有消费者的主机不会被拨号**：卸载了该主机最后一个工作区、也没有「开启」状态的保存转发时，后台循环会停——
-  否则关掉的工作区会一直把主机连回来。重新挂载或选择「重新连接」即可。
+  否则关掉的工作区会一直把主机连回来。重新挂载或点「立即重连」即可。
 - **「断开」是终态**：手动断开后不会自动重连，否则那个按钮就毫无意义。下一次操作（打开文件、跑命令）会按需连上。
 
 `ssh_workspace_status` 的 `reconnecting` 字段给出同样的信息：`phase` 为 `waiting` / `connecting` / `gave-up`，
@@ -406,11 +480,11 @@ exporter，`debug` 又被默认级别丢弃），见 [development.md](./developm
 
 按以下顺序排查：
 
-1. **面板「重新连接」**用来发起一次连接尝试，顶部提示会显示结果。
-2. **unknown SSH host**：别名既不在 `$DSH_HOME/dsh-ssh.json` 存储中，也没有对应的具体 `Host` 块——检查拼写；`~/.ssh/config` 的 `Include`、`Match`、通配块**不被解析**，请显式写出具体 `Host` 别名，或在面板中添加主机（见 [hosts.md](./hosts.md)）。
-3. **认证失败**：key 认证先看主机行的「密钥未就绪」（`check-key`）标识——`keyPath` 在本机不存在或不可读；密码认证确认存储中的密码；agent 认证确认 `SSH_AUTH_SOCK`（或 `agentPath`）可用。密码与口令便于排查时可以临时改用本地 `ssh` 对照验证连通性。存储中的密码/口令是加密的，若报 `cannot read the stored secret for host …`，说明 `$DSH_HOME/dsh-ssh.key` 缺失或被更换——在面板重新保存该主机（见 [hosts.md](./hosts.md)）。
+1. **面板「测试连接」**：先在「远程工作区」面板对目标主机实测一次，成功/失败会以顶部 toast 明示，是成本最低的定位手段。
+2. **unknown SSH host**：别名既不在 `$DSH_HOME/dsh-ssh-workspace/dsh-ssh.json` 存储中（旧版在 `$DSH_HOME/dsh-ssh.json`，仍可读并自动迁移），也没有对应的具体 `Host` 块——检查拼写。`~/.ssh/config` 的 `Include` 会被跟随、`Match` 会被求值，**通配符 `Host` 块**不贡献身份字段；请显式写出具体 `Host` 别名，或在面板中添加主机（见 [hosts.md](./hosts.md)）。
+3. **认证失败**：key 认证先看主机行的「密钥未就绪」（`check-key`）标识——`keyPath` 在本机不存在或不可读；密码认证确认存储中的密码；agent 认证确认 `SSH_AUTH_SOCK`（或 `agentPath`）可用。密码与口令便于排查时可以临时改用本地 `ssh` 对照验证连通性。存储中的密码/口令是加密的，若报 `cannot read the stored secret for host …`，说明 `$DSH_HOME/dsh-ssh-workspace/dsh-ssh.key`（旧版在 `$DSH_HOME/dsh-ssh.key`）缺失或被更换——在面板重新保存该主机（见 [hosts.md](./hosts.md)）。
 4. **主机密钥不匹配**：连接被拒，错误信息为「the server presented a different host key than the one recorded on first connect」并列出 `recorded` / `presented` 两个指纹。含义：该主机本次出示的密钥与首次连接时记录的（`dsh-ssh.json` 的 `knownHosts` 段）不一致——可能是主机重装系统或合法轮换了密钥，也可能是中间人。**先与管理员核对新指纹**；确认可信后，在「远程工作区」面板对该主机执行「忘记主机密钥」，再重连（重新 TOFU 记录）。若没有预期的密钥变更，不要继续连接。
-5. **jump host / ProxyCommand 被拒**：插件不支持跳板，`resolve` 会直接报错说明。改用无跳板的主机条目，或换用其它工具连接该主机。
+5. **`ProxyJump` 链建不起来**：`ProxyJump` 是**支持**的，报错会点名是哪一跳、哪条链（`ProxyJump hop "bastion" (via bastion → target): …`）。常见原因：跳板机别名本身没解析出来（见第 2 条）、某一跳的凭据或主机密钥不匹配（见第 3、4 条）、跳板机拒绝 `direct-tcpip` 转发（sshd 的 `AllowTcpForwarding`）、链里出现自引用或重复跳（解析期就拒绝）。`ProxyCommand` 仍然被拒——它是任意本地命令执行，改用 `ProxyJump` 或去掉该项。
 6. **端口 / 网络**：确认 `host` 与 `port` 可达；本地 `ssh -p <port> user@host` 能连通的话，插件侧再查凭据与配置来源（store 覆盖 `~/.ssh/config`，同别名以 store 为准）。
 7. **面板接口 403 / 请求被拒**：宿主路由只服务本机（回环地址且 `Host` 头为本机监听的 `localhost`/`127.0.0.1`/`[::1]` 拼写）。如果你通过反向代理或自定义域名访问 DSH 界面，这些请求会被拒——属预期行为（防 DNS rebinding），不是故障。
 
@@ -422,14 +496,51 @@ exporter，`debug` 又被默认级别丢弃），见 [development.md](./developm
 - **shell 命令落点由 `workdir` 决定**：`pwsh` / `bash` 工具的 `workdir` 为 `ssh://` 时命令在远端主机执行，按 POSIX shell 语义、不受本机文件沙箱约束（以远端登录用户权限运行）；本地 `workdir` 的命令仍在本机、仍受沙箱围栏。要跑到未挂载的路径上，或需要确认某条命令到底在哪台机器执行，用 `ssh_workspace_exec`。
 - **变更监视：优先事件推送，否则轮询**：远端有 `inotifywait` 时，监视走 `inotifywait -m` 的事件流，变更即时上报，也不受元数据精度限制。没有该工具（或该路径无法被监视）时回落到轮询——SFTP 没有可移植的变更通知，文件树 / 预览的自动刷新靠 stat / readdir 快照比对，基础间隔约 2 秒，空闲目录会自适应退避到 5–10 秒，任一变更立即回到 2 秒（见 [architecture.md](./architecture.md) 的「远端变更监视」）；读路径另有 1.5 秒的元数据缓存，但变更检测直读服务器、不吃缓存。轮询模式下 SFTP 元数据没有亚秒时间戳——同一秒内等长的连续改写可能**不触发**刷新（增、删、改名总能感知）；需要立即看到最新内容时重新打开或重新读取即可。推送通道意外中断时会自动重新挂上轮询，不会静默失效；无法继续的监视故障会以一次 Error 回调上报（界面按既有的失效路径处理），不会静默挂死。
 - **终端的 shell 偏好是全局单值**：浏览器的 `dsh.terminal.shell` 只记一个路径，不区分主机。在两台路径布局不同的主机之间切换时，偏好里那个路径在另一台上不存在，菜单会回落到那台主机发现列表的第一项（通常是它的登录 shell）——这是宿主的行为，不是插件缺陷。另外，「新建终端」菜单列的是**该主机上真的存在**的 shell；主机不可达时菜单显示 failed 并可重试，**不会**退回成本机列表（那会让人以为选中的 shell 真在远端跑）。没选 shell 直接开终端时，宿主给的 `shellPath` 来自本机 `resolveShell`；插件按**家族**把它换成该主机发现到的那一支（本机默认 bash → 远端 bash），主机没有这个家族时才回落 `sh -l`——所以「不选直接开」用的是同家族的 shell，而不是远端自己的默认登录 shell。最后一条：那份 shell 清单**只在重连时重探**，既没有 TTL 也没有手动刷新入口——在一条一直不断的连接上给主机新装了 shell，菜单里看不到，重连一次或重启 DSH 即可。
-- **不支持 jump host / ProxyCommand**：见上节。
+- **`ProxyCommand` 不支持（`ProxyJump` 支持）**：见上节第 5 条。
 - **后台重连有上限，且需要「有人在用」**：重试间隔从 1 秒指数增长到 60 秒封顶，默认不限次数，
-  但只在还有消费者时进行（已挂载工作区、已保存且开启的转发、**连接开关打开过的主机**）。
-  进程退出后没有后台循环，重启 DSH 时插件会把开关打开过的主机重新连上（见上节），
-  其余主机等到下一次操作。策略可用插件配置 `engine.reconnect` 调整（见根 README 的配置表），
+  但只在还有消费者时进行（已挂载工作区、已保存且开启的转发）。进程退出后没有后台循环，重启 DSH
+  才会重新连接。策略可用插件配置 `engine.reconnect` 调整（见根 README 的配置表），
   设 `engine.reconnect: false` 可退回「只在操作时重连一次」的旧行为。
-- **原子写的降级**：远端写入采用「同目录暂存文件 + rename 原子替换」。当 SFTP 服务端未广告 `posix-rename@openssh.com` 扩展时，先删除目标再重命名，存在极小的非原子窗口——写入内容不会损坏，但极短时间窗内该路径可能短暂不存在。
+- **原子写的降级**：远端写入采用「同目录暂存文件 + rename 原子替换」。当 SFTP 服务端未广告 `posix-rename@openssh.com` 扩展时，回退路径先把已有目标改名成唯一 backup（`<目标>.dsh-bak-<12 位十六进制>`），再把暂存改名到位，最后删掉 backup；第二次改名失败会把 backup 恢复回原路径。因此旧目标**不会**在失败时消失，极短时间窗内该路径可能短暂不存在。若恢复也失败（权限或断连），错误文案会点名 backup 路径——那个文件还在远端，手工改名回来即可。
 - **重启后需重新插上插头**：已登记（register）的 `ssh://` 工作区在重启后自动重新挂载（见 [architecture.md](./architecture.md) 的「工作区登记」）；但如果注册表记录已被清理而挂载仅存在于内存，需重新 `ssh_workspace_mount`。
+
+### `run_in_background` 报 `session "[object Object]" has no live agent`
+
+整句形如：
+
+```text
+could not start a background job: session "[object Object]" has no live agent (background job owner must be live)
+```
+
+**这不是「会话真的不在了」，而是把错误的东西当成了 owner。** 宿主 `ctx.jobs.start()` 的 `owner` 是一个**会话 id 字符串**：`dsh-jobs-local` 的 `resolveOwner()` 用 `agents.get(id)` 去查活着的 Agent，而那张表就是以会话 id 为键的；宿主自己的 bash 工具传的也是 `exec.agent.id`。插件早期版本把 `exec.agent`（Agent 对象）直接传进去，哈希表当然查不到，`${session}` 又把对象打印成 `[object Object]`，于是有了这句既没说是谁、也看不出该查什么的话。
+
+现在插件传 `agent.id`（拿不到时回落 `agent.session.id`），日志里因此会重新出现真实的任务 id；拿不到任何 id 的组合仍退化为同步执行（结果里写 `the command ran inline`），不会凭空造一个没人能取回的 id。若升级后仍报同一句，按顺序自查：宿主是否加载了 `@deepseek-ai/dsh-jobs`、`@deepseek-ai/dsh-jobs-local` 与某个 job controller（`dsh-tool-jobs`）；该会话的 Agent 是否真的活着（宿主的 `agents.list()` 里能看到它）。
+
+### `run_in_background` 报 `Cannot read properties of undefined (reading 'then')`
+
+owner 通过之后的下一个坑，整句形如：
+
+```text
+could not start a background job: Cannot read properties of undefined (reading 'then')
+```
+
+**这次是 `run` 钩子少还了一个 `done`。** 宿主 `registry.start` 拿到 `spec.run(handle)` 的返回值后，紧接着就同步读 `hooks.done` 并 `.then(...)` 等结果；契约是 `{ done: Promise<{status, detail?}>, cancel }`（宿主自己的 bash 任务返回 `{ done: job.done, cancel }`）。插件早期只返回了 `{ cancel }`，`undefined.then` 便直接炸在注册阶段。
+
+现在 `run` 返回的 `done` 会在命令结束时兑现：成功是 `{ status: 'completed' }`，超时、`success: false` 或抛错是 `{ status: 'failed', detail }`，并且永不 reject（宿主把 reject 记成 producer 违约）。若这之后还出问题，通常是 job 控制器与本插件版本不匹配：确认 `dsh-jobs-local` 的 `registry.start` 仍以 `hooks.done` 为准。
+
+### 后台命令跑到一分钟就被杀
+
+症状：`run_in_background` 起的长命令在 60 秒左右结束，结果里是
+
+```text
+error: command timed out after 60000 ms
+```
+
+诊断报告的命令记录会标成 `background timed out`（例如 `for i in $(seq 1 300)` 只跑到第 60 行）。
+
+**原因是默认预算漏进了后台分支**：`engine.exec` 把「未设置 `timeoutMs`」当作 60000 ms，而后台任务本该没有上限。插件先前没有显式传 `timeoutMs`，于是继承了这个默认值。
+
+现在 `timeoutMs: 0` 是**显式的「无预算」**（与「未设置」区分开），后台任务固定走这条，所以 `timeoutMs` 参数在 `run_in_background` 时不生效——要提前停，只能 `job_kill` 或面板里的「终止」。如果升级后仍在整分钟被结束，先确认插件版本，再看调用方是不是绕过了工具直接调 `engine.exec` 且没传 `timeoutMs: 0`。
 
 ## 相关
 

@@ -18,13 +18,56 @@
   用 `ctx.inject(['fs', 'workspaceRegistry'], …)` 恢复重启前登记的远端工作区；
   用 `ctx.inject(['fs', 'webServer'], …)` 注册浏览器半边的 HTTP 路由。
   这些注入都可以晚于本插件出现，安装顺序无关。
-- **客户端半边**（`lib/client.js`）：单文件包，由 DSH 客户端的模块加载器
+- **客户端半边**（`lib/client/client.js` 加 18 个手写 chunk：1 份启动清单、7 个启动期、1 个 `apply` 期、9 个按需；另有 1 个构建产物 `client.editor-engine.js`）：由 DSH 客户端的模块加载器
   （`window.__ModuleLoader__.load({ id, factory })`）直接执行，通过 `slots`
   服务挂载「远程工作区」面板与「添加工作区」菜单，并做工作区标记的 DOM 装饰。
+  文件树右键菜单是**模型 + 一个渲染器**：`rowMenuModel` / `blankMenuModel` 先产出一份
+  描述数组（顺序、分隔线、禁用条件、动作都在里面），`openTreeMenu` 把它交给
+  `renderMenuDom` 画成插件的浮动菜单。这里曾经有第二个渲染器——把模型交给宿主的
+  `ctx.contextMenus` 去画——结果是同一次右键在本地工作区里长成宿主的菜单、在远端工作区里
+  长成插件的菜单；同一个手势两种长相，所以那条路被删掉了，宿主侧一个 provider 都不再注册
+  （宿主自己给别的 target 画的菜单不受影响）。
+  模型不发请求，所以打开菜单永远不等网络；只读策略在菜单已经画出来之后再到，命中就把四个写动作
+  就地 `disabled` 并把理由写进 `title`（`node.disabled` / `node.title`），失败的那次查询不降级成拒绝。
+  策略答案按「会话 + 根」缓存 30 秒，同一个 key 的在途请求只发一次（缓存要等答案落地才写，否则连点两次就是两个请求），缓存上限 32 条。
+  策略查询是 fire-and-forget：菜单先开，答案后到——让打开动作等一次往返，就是让「右键」在慢链路上卡一秒。
+  `apply` 是 `async`，开头 `await loadBootChunks()` 拿回来再注册任何 slot。**启动集与它们的顺序是一份可检查的声明，不是写死的三段**：
+  页面最先 fetch 的是 `lib/client/client.chunks.js`，它只有数据与两个纯函数——`CHUNKS`（每个 chunk 的 `borrows` 与 `after`）、
+  `bootLevels()`（把 `after` 折成批次，未知依赖与环都抛错）、`unmetBorrows()`（每批取回前问「借的名字真的到了吗」）。
+  七个启动期 chunk 声明为 `boot: true`；面板里「打开才画」的两个区域声明为 `boot: false`（懒加载，因此不许声明顺序）。
+  `loadBootChunks()` 按批次并发取回，**每批到货就整块 `Object.assign` 到 `module.exports`**，于是不再有手写的重发布名单：
+  一个名字在导出里，是因为拥有它的 chunk 导出了它，而不是因为谁记得在清单里添一行。
+  声明不是注释，是被校验的契约：每个手写 chunk 在自己的 `CHUNK` 常量里写同一份 `borrows`，
+  `node scripts/client-map.mjs --check-deps`（`npm run check` 的一环）把两份对齐、把 `borrows` 与源码里真实的读名**双向**比对，
+  并拒绝未知依赖、环、以及给懒加载 chunk 声明顺序。给 `client.marks.js` 的 `borrows` 塞一个不存在的名字，报错会点名 chunk 与名字；
+  把 kernel 挪到 marks 后面，报的是「boot order has a cycle」。分批不是洁癖：chunk 在**自己的 factory 执行期间**就会
+  destructure 借来的名字，所以「谁先到」是契约的一部分；`unmetBorrows()` 把「还没到」记成一条诊断而不是静默发一个 `undefined` 下去。
+  最先取回的是**无状态底层**（`lib/client/client.kernel.js`，手写 chunk 里最大的一个）：
+  API 表、fetch、选择模型的接线、分块上传、选择器入口、菜单的 DOM 读取、forge 页的反射。
+  它是按**层**切的——从每个声明出发遍历它引用到的一切，只要走到任何模块级 `let` 就留下，
+  剩下的才搬走；拼缝只有一个方向，这份代码不从主包借任何名字。
+  随后是四份**数据**：字典（`lib/client/client.locale.js`）、样式表（`lib/client/client.styles.js`）、
+  图标（`lib/client/client.icons.js`），以及两份纯规则：队列（`lib/client/client.queue.js`——没有钟、
+  没有 DOM、不读 `translate`；队列状态与搬字节的 worker 仍在主包）与翻选模型
+  （`lib/client/client.selection.js`——同一个理由，而用它的文件树接线留在主包），
+  以及整块工作区装饰（`lib/client/client.marks.js`——状态全在自己手里，`apply` 之后立刻
+  开始观察）。kernel 必须**先单独**取回：`client.marks.js` 在自己的 factory 执行期间就解构
+  `API`、`fetchJson`、`TREE_ROW_SELECTOR`、`rowReferenceKind`，而这四个现在都在 kernel 里——这条
+  依赖就是清单里 kernel 与 marks 之间那条 `after` 边的来历，而不是「向来如此」的惯例。
+  交互界面按需懒加载：三个对话框、主面板、添加工作区流程、转移队列浮层，分别是
+  `lib/client/client.dialogs.js`、`lib/client/client.panel.js`、
+  `lib/client/client.add-workspace.js`、`lib/client/client.transfer-queue.js`；更改请求页脚是
+  `lib/client/client.history.js`。面板内部还有两个区域各占一个 chunk，在**对应界面第一次渲染时**
+  取回：`lib/client/client.forwards.js`（端口转发区：新建表单 + 已存映射的每一行）与
+  `lib/client/client.panel-audit.js`（命令审计 tab：保留条数、工作区筛选、表格与事件环）。
+  这两个 chunk 只负责画：草稿、busy 标志、toast 与路由调用都留在面板里，因为它们要打 `/status`
+  轮询和同一个通知通道；列表的高度上限组件也留在面板（宿主、挂载、转发三处共用一个实现），以
+  prop 传入。这样拆完面板从 3,093 行降到 2,685 行，两个区域加起来 548 行，只在用户真的打开那个
+  tab / 设置页时才付下载与解析的代价。
 
 一次远端读取的路径：模型 read 工具 → `ctx.fs.readText(target)`
 （`target.targetKey` 形如 `ssh://alias/abs/path`）→ 被接管的 `ctx.fs`
-（`lib/remote-fs.js` 的 `RemoteFileSystem`）按拼写分派 → 远端半边走 SFTP；
+（`lib/fs/remote-fs.js` 的 `RemoteFileSystem`）按拼写分派 → 远端半边走 SFTP；
 其余拼写原样转发给部署自己的本地后端。
 
 ## 接管 ctx.fs
@@ -32,7 +75,7 @@
 Cordis 拒绝在同一作用域第二次 `provide('fs')`（实现按服务的隔离符号登记，
 会撞键），`ctx.set('fs', …)` 也被拒（只有提供该服务的 fiber 能覆盖它的值）。
 部署本身已经挂了本地后端，所以插件不重新注册服务，而是**给现存的那个
-`ctx.fs` 实例打补丁**（`lib/patch-fs.js`）：
+`ctx.fs` 实例打补丁**（`lib/patch/patch-fs.js`）：
 
 - 远端方法装成实例的**自有属性**（自有属性覆盖原型链，且对已注册的服务
   安装属性不会失败）；
@@ -50,7 +93,7 @@ Cordis 拒绝在同一作用域第二次 `provide('fs')`（实现按服务的隔
 会被同一 cwd 再次判为远端，形成无限互相委派（表现为预览点击后
 `Maximum call stack size exceeded`）。
 
-**本机路径直通先于远端分类。** `lib/passthrough.js` 用词法前缀判定一个裸绝对路径是否属于
+**本机路径直通先于远端分类。** `lib/fs/passthrough.js` 用词法前缀判定一个裸绝对路径是否属于
 本机（默认 `$DSH_HOME/attachments`、`$DSH_HOME/plugins`）：命中的路径在 `resolve` / `lstat`
 进入远端分支**之前**交给本地后端，`node:path.resolve` 的桥接也在 POSIX 绝对分支之前做同样
 判定。路由层把路径交回本地后端时**必须去掉 `opts.cwd`**——否则被接管的 `resolve` 会按那个
@@ -66,8 +109,8 @@ Cordis 拒绝在同一作用域第二次 `provide('fs')`（实现按服务的隔
 
 **显式 scheme 是第三类输入，而回退是唯一的存在性判定。** `<scheme>:<abs>` 在 `resolve` /
 `lstat` 里先被 `parseLocalScheme` 剥成裸绝对路径，再走同一套前缀与引用表判定——它不新增
-分类器，只是把“这条拼写属于本机”从推断变成声明。前缀名与回退开关的唯一真相在 `dsh-ssh.json`
-的 `passthrough.<field>`，`lib/passthrough-settings.js` 是唯一写入者，`lib/index.js` 在装缝之前
+分类器，只是把“这条拼写属于本机”从推断变成声明。前缀名与回退开关的唯一真相在 `dsh-ssh-workspace/dsh-ssh.json`
+的 `passthrough.<field>`，`lib/fs/passthrough.js` 底部的 `PassthroughSettings` 是唯一写入者，`lib/index.js` 在装缝之前
 `activate()` 一次把它 `configure` 进 live matcher，之后面板改动直接写穿、无需重启。
 
 回退之所以特殊：它是全仓库唯一一处**先问远端存不存在、再决定去哪个世界**的判定，与上面
@@ -80,9 +123,10 @@ Cordis 拒绝在同一作用域第二次 `provide('fs')`（实现按服务的隔
 **直通的作用域只有 `ctx.fs`，这是有意为之的边界。** 判定点嵌在 `ctx.fs.resolve` / `lstat` 与
 `node:path` 的桥接里，因此它覆盖的是“经过 `ctx.fs` 的文件系统调用”；任何**绕过 `ctx.fs`、
 直接把路径交给子进程**的读取都碰不到它。典型例子是 dsh-ops：它把会话 cwd 原样作为
-`ctx.subprocess.spawn` 的 `cwd` 交给本机 worker（`lib/execution/files.js` 的
-`exchange(subprocess, { argv, cwd, … })`），而 `lib/patch-subprocess.js:223` 的远端桥只放行
-`git` 与 `rg`，于是 worker 被拒并报 `EXECUTOR_UNAVAILABLE`。这不是本插件可以就地补掉的缺口：
+`ctx.subprocess.spawn` 的 `cwd` 交给本机 worker（dsh-ops 包内部 `lib/execution/files.js` 的
+`exchange(subprocess, { argv, cwd, … })`——那是宿主包的文件，不是本插件的），而
+`lib/patch/patch-subprocess.js:239` 的 `remoteCommandFor()`（按函数名找，行号会漂）的远端桥
+只放行 `git` 与 `rg`，于是 worker 被拒并报 `EXECUTOR_UNAVAILABLE`。这不是本插件可以就地补掉的缺口：
 worker 是本地 Windows 可执行文件，`Path::new(root).is_absolute()` + `canonicalize` 消化不了
 `ssh://` 拼写，且它只有本地文件系统访问——「本地进程 + 远端根」是结构性问题。插件因此不假装
 覆盖它，而是在系统提示里说明边界与替代入口（见 [features.md](./features.md) 的边界表）。
@@ -143,7 +187,7 @@ worker 是本地 Windows 可执行文件，`Path::new(root).is_absolute()` + `ca
 
 词法围栏（`isRemotePathUnder`，规范化后做前缀比较）只是快路径；写 / 删
 操作在落盘前还做一次**服务器 `realpath` 裁决**（`assertFencedRealpath`，
-`lib/remote-fs.js`）：目标**父目录**经 `sftp.realpath` 解析后必须仍落在已
+`lib/fs/remote-fs.js`）：目标**父目录**经 `sftp.realpath` 解析后必须仍落在已
 挂载根内，否则 `FS_OUTSIDE_WORKSPACE`。没有这一步时，围栏内一个指向外部的
 符号链接（或中间目录为符号链接）会让词法判断与真实落点不一致，写入 / 删除
 即可越界。覆盖点为所有写、删入口——原子替换（`#publish`）、`copyFile` 直写
@@ -196,7 +240,7 @@ ctx.sandbox.confine(argv, policy, signal) →  包一层 runner argv
 ctx.subprocess.spawn / spawnTerminal      →  这里才是本插件接管的那一层
 ```
 
-`resolve()` 把远端会话的 cwd **原样**返回（`ssh://qiyk/home/qiyk/test/dsh-ssh-workspace`），
+`resolve()` 把远端会话的 cwd **原样**返回（`ssh://dev/home/dev/test/dsh-ssh-workspace`），
 而 `confine()` 把它当**主机路径**处理。Windows 的 ACL 提供方在
 `materializeAclGrant` 里先做 `isTempRootInsideWorkspace(root, tmpdir())`，实现是
 `relative(realpathSync.native(root), realpathSync.native(tmpdir()))`——对
@@ -205,14 +249,14 @@ ctx.subprocess.spawn / spawnTerminal      →  这里才是本插件接管的那
 
 ```
 sandbox-local: windows-acl workspace and temp directory resolution failed: Error: ENOENT:
-no such file or directory, realpath 'C:\Users\…\ssh:\qiyk\home\qiyk\test\dsh-ssh-workspace'.
+no such file or directory, realpath 'C:\Users\…\ssh:\dev\home\dev\test\dsh-ssh-workspace'.
 The command did not run; … or run with danger-full-access.
 ```
 
 **命令根本没起来**，本插件的 seam 一次都没被问到。bwrap / Landlock / Seatbelt
 虽然不 realpath，但会把同一个假路径写进 profile，匹配不到任何东西。
 
-`lib/patch-sandbox.js` 用与 `patch-fs.js` 相同的手法接管**已在位的**
+`lib/patch/patch-sandbox.js` 用与 `patch-fs.js` 相同的手法接管**已在位的**
 `ctx.sandbox.confine`：policy 里的 `workspaceRoot` 是 `ssh://` 时，换成一个真实
 存在的本机目录再调原实现，其余字段（`mode` / `sessionId`）原样带过，
 `additionalWritableRoots` 里只剔掉远端项。三个约束值得记下：
@@ -224,7 +268,7 @@ The command did not run; … or run with danger-full-access.
 - **替身根必须稳定**。`dsh-sandbox-local` 按 `workspaceRoot` 缓存 ACL 授权，
   每次调用换一个新目录就会每条命令泄一个常驻 ACE。固定名字让所有远端会话
   共用同一个（空）目录的同一个授权。
-- **绝不能改 `ctx.sandboxPolicy.resolve`**。`lib/mode-gate.js` 的
+- **绝不能改 `ctx.sandboxPolicy.resolve`**。`lib/core/mode-gate.js` 的
   `writeScopeRootOf` / `workspaceWriteScopeRefusal` 正是拿这个 `ssh://` 拼写做
   `workspace-write` 的会话级收窄；把 resolve 改成返回本机路径，会让那段比较
   失去意义、所有已挂载根都变成可写。只改交给提供方的那份参数。
@@ -243,7 +287,7 @@ runnerFailureRules }`，调用方据此判定 runner 失败与拒绝信号，所
 
 `ctx.shell` 与 `ctx.fs` 是同一种 seam：部署已挂了本地执行器（Windows 上是
 `dsh-pwsh-sandbox` 包着 `PwshLocalExecutor`），且每上下文只允许一个实现。
-`lib/patch-shell.js` 用与 `patch-fs.js` 相同的手法接管 `execute`：`workdir`
+`lib/patch/patch-shell.js` 用与 `patch-fs.js` 相同的手法接管 `execute`：`workdir`
 以 `ssh://` 开头时改在远端执行，其余 spec 原样转发——本地命令仍走部署自己
 的沙箱围栏。`resolve` 无需包装（它原样透传 `workdir`，而 `node:path.isAbsolute`
 的桥接已让 `ssh://` 通过宿主的「绝对路径」校验）。
@@ -260,14 +304,23 @@ runnerFailureRules }`，调用方据此判定 runner 失败与拒绝信号，所
 为 `undefined`，只有收到 `exit-signal` 才置 `null`，因此「传输层断开且未收到
 任何 exit-status」以 `close(undefined)` 呈现。两种拼写都表示**命令从未上报
 状态**，必须走 `fail(...)` 报连接丢失——只判 `=== null` 会把断连当成
-`status: 'completed'` 的正常完成（`lib/engine.js` 用 `typeof code !== 'number'`、
+`status: 'completed'` 的正常完成（`lib/engine/engine.js` 用 `typeof code !== 'number'`、
 `patch-subprocess.js` 用显式双判，语义一致）。真正的非零退出码（如 `exit 1`）
 是有效结果，仍按 completed 结算并保留 `exitCode`。
 
 命令组装为 `export <env/dshEnv>; cd '<远端路径>' && <命令>`，由远端登录 shell
-按 POSIX 语义执行——远端不是 PowerShell，公告已向模型说明。**沙箱边界**：
-本机文件沙箱不跨 SSH，spec 上的 `sandboxPolicy` 对远端 workdir 不适用，远端
-命令以远端登录用户的完整权限运行。
+按 POSIX 语义执行——远端不是 PowerShell，公告已向模型说明。
+
+**哪些环境变量会过去**：`lib/core/remote-env.js` 的白名单说了算，shell 与
+subprocess 两条通道共用同一个 `remoteEnvEntries()`。放行的是 `DSH_`、`GIT_`、
+`LC_` 三个前缀，加上 `LANG`、`LANGUAGE`、`TERM`、`COLORTERM`、`NO_COLOR`、
+`FORCE_COLOR`、`CLICOLOR`、`CLICOLOR_FORCE` 八个具名变量；其余一律不导出，
+值为 `undefined` 的也跳过（本地 spawn 把 `undefined` 当「不设置」，远端
+`export KEY='undefined'` 恰好相反）。这不是「过滤敏感名字」的拒绝列表——新
+增的环境变量默认**不**越过 SSH 边界，要过去必须先进清单。
+
+**沙箱边界**：本机文件沙箱不跨 SSH，spec 上的 `sandboxPolicy` 对远端 workdir
+不适用，远端命令以远端登录用户的完整权限运行。
 
 > **文件写入与命令执行不同**：`ctx.fs` 的远端分支**会**读取 `sandboxPolicy.mode`
 > （见「沙箱模式与挂载根是两件事」）。这里的「不适用」只指 `ctx.shell` /
@@ -284,7 +337,7 @@ runnerFailureRules }`，调用方据此判定 runner 失败与拒绝信号，所
 
 `ctx.subprocess` 是文件工具两个助手启动短命子进程的 seam：glob/grep 的
 ripgrep 与变更追踪的 git，二者都从会话 header 取 cwd，因此远端工作区上
-spec 里是 `ssh://` 拼写、本机运行时无法使用。`lib/patch-subprocess.js` 用与
+spec 里是 `ssh://` 拼写、本机运行时无法使用。`lib/patch/patch-subprocess.js` 用与
 patch-fs/patch-shell 相同的手法接管 `spawn`：`spec.cwd` 为 `ssh://` 时经
 `engine.acquire()` 复用连接、`client.exec()` 在远端执行；其余 spec 绑定原始
 receiver 原样转发。
@@ -335,7 +388,7 @@ receiver 原样转发。
   `ssh://alias/…` 当相对路径解析（`<cwd>\ssh:\alias\…`），文件名里 `:` 非法，于是程序会以
   chdir 的 ENOENT 结束——即使 spawn 被放行也一样。
 
-`lib/patch-ptc.js` 接管已在位的 `ctx.ptcRuntime.resolve`：先调用提供方原实现，再只把返回 spec
+`lib/patch/patch-ptc.js` 接管已在位的 `ctx.ptcRuntime.resolve`：先调用提供方原实现，再只把返回 spec
 里**远端**的 `cwd` 换成 `patch-sandbox.js` 使用的同一个替身根。这样 spawn 与每次 chdir 读到的
 是同一份本机目录，而 `sandboxPolicy`（连同 `ssh://` 的 `workspaceRoot`）、`program`、`bindings`、
 `stateOwner`、`timeoutMs` 全部原样带过——mode gate 与沙箱补丁依赖那个远端拼写。本地 cwd 的
@@ -357,8 +410,8 @@ worker」不成立；而改动前这条路是**完全跑不起来**，不是「�
 拼写，这些调用会落到本机（Windows 会把 `ssh://…` 解析成相对路径）并以 ENOENT
 失败；`isAbsolute` 也把它判为相对。
 
-`lib/fs-shim.js` 替换对应行为：只有 `ssh://` 拼写（及上节已学习的 scratch
-镜像）改走远端，其余路径原样转发；然后 `module.syncBuiltinESMExports()`
+`lib/fs/fs-shim.js` 替换对应行为：只有 `ssh://` 拼写（及上节已学习的 scratch
+镜像、以及下面说的**已学习裸远端路径**）改走远端，其余路径原样转发；然后 `module.syncBuiltinESMExports()`
 同步到内建模块的 ESM facade——已加载模块的
 `import { mkdir } from 'node:fs/promises'` 命名绑定也因此生效。覆盖面：
 
@@ -369,6 +422,8 @@ worker」不成立；而改动前这条路是**完全跑不起来**，不是「�
 | `fs.readdir` | 走 SFTP；名字数组与 `withFileTypes` 的 `Dirent` 两种形态都复刻——类型判别取条目自身属性，符号链接既非文件也非目录（`@` 补全因此不会下钻目录符号链接）；`recursive` 明确 `ENOTSUP`。`@` 补全的远端扫描即此路径 |
 | `fs.copyFile` | ssh 源经 SFTP 读（错误按 errno 映射，`FS_NOT_FOUND` → `ENOENT`）；目标为本机 scratch 时另镜像写远端（`GIT_INDEX_FILE` 指向的文件必须真在远端） |
 | `fs.open(path, 'r')` | 只读 SFTP FileHandle（`stat` / `read` / `readFile` / `close`；单次读封顶 256KB），`inFlight` 钉住连接防止空闲回收；写模式同步 `EINVAL` |
+| `fs.readFile` | `ssh://` 拼写整读（沿用 `open` 的 256KB 单次读上限）；也服务**已学习的裸远端路径**，见上节/下条 |
+| 学习到的裸远端路径（`capture-paths.js`） | `open` / `stat` / `lstat` / `readFile` 在交给本机之前先做最长前缀匹配：某一 `ssh://` 命令的 `cwd` 被记下（含父目录，first-learn-wins），于是宿主变更追踪用 `ctx.fs.processPath()` 拿到的裸远端路径也能读到内容。命中**不**是授权：仍要求落在已挂载根内、停用工作区照旧拒绝；**无活连接时 `stat` 给合成目录、内容读直接 `ENOENT`（绝不为捕获拨号）**；超过 256 KiB 的整读抛 `EFBIG`，让宿主按「缺席」处理而不是拿半截内容做 diff。连接代次上升时该别名下学到的前缀作废；同一路径被两台主机同时声明则按歧义处理、返回 `ENOENT`（宁可读不到，不可读错机器） |
 | `fs.rm` | ssh 目标围栏内远端 `rm -rf`；已学习的 scratch 镜像 → 远端删除（尽力而为）+ 本机清理 |
 | `path.isAbsolute` | `ssh://` 恒真 |
 | `path.resolve` / `join` | 含 `ssh://` 时折叠为规范拼写——绝对 POSIX 参数替换远端路径、相对段追加、Windows 绝对参数复位回本机；左侧参数被绝对参数吞掉，与 node 语义一致 |
@@ -419,7 +474,7 @@ const directorySchema = z.string().min(1).refine(isAbsolute).nullable()
 `历史加载失败：failed to project session … Invalid input（gateway/internal）`——错误链一路
 穿透到 gateway，提示里看不出真正原因。
 
-插件不去改部署自带的 bundle（升级即失效），而是在 `lib/patch-projection.js` 里把**已注册**的那个
+插件不去改部署自带的 bundle（升级即失效），而是在 `lib/patch/patch-projection.js` 里把**已注册**的那个
 单元的两个 schema 换成惰性判定：`ssh://` 直接放行，其余原样交给原 schema。因为每个读路径都经
 `def.stateSchema.parse` / `def.wire.viewSchema.parse`，替换这两个成员即覆盖 `restore`、
 `viewCheckpoint`、`snapshot`、`cachedSnapshot`、`hydrate` 与变更推送。`register` 同时被包一层，
@@ -438,27 +493,54 @@ const directorySchema = z.string().min(1).refine(isAbsolute).nullable()
 
 结论经引擎的 `noteUpstreamWorkaround()` 落到 `ssh_workspace_status` 的 `upstreamWorkarounds`
 与一条 `upstream` 事件上——**不走 `ctx.logger`**，因为本部署没有 console exporter，
-写进 logger 等于写进注释（见 [diagnostics.js](../lib/diagnostics.js) 的模块说明）。
+写进 logger 等于写进注释（见 [diagnostics.js](../lib/core/diagnostics.js) 的模块说明）。
 登记与删除步骤见 [upstream-workarounds.md](./upstream-workarounds.md)，
 模式本身见 [upstream-workaround-pattern.md](./upstream-workaround-pattern.md)。
 
 ### 接缝接管的结果表（`seams`）
 
 `upstreamWorkarounds` 回答的是「宿主是否已经前进、我这条补丁能不能删」。它的镜像问题是
-「我这次接管到底有没有装上」，两者给出的启动画面**长得一模一样**：都没有输出。所以每个
-`patch-*.js` 的安装点在 `lib/index.js` 里统一走 `installSeam()`，把结果记进
-`engine.seams`，再由 status 工具、面板 status 路由与诊断报告三处同时提供：
+「我这次接管到底有没有装上」，两者给出的启动画面**长得一模一样**：都没有输出。所以各服务
+接缝在 `lib/index.js` 里统一走 `installSeam()`（其中 shell 发现的实现在 `lib/surface/shell.js`，
+不在 `lib/patch/`），把结果记进 `engine.seams`；唯一例外是外交补丁 `patch-projection.js`，它在
+`lib/index.js:570` 直接调用 `installProjectionRelaxation()`，走 `upstreamWorkarounds` 通道而不进
+`seams`。结果再由 status 工具、面板 status 路由与诊断报告三处同时提供：
 
 | 状态 | 含义 | 是否算问题 |
 | --- | --- | --- |
-| `installed` | 服务在，包装已装 | 否 |
+| `installed` | 服务在，包装已装；`detail` 记着这次验证通过的形状键（`shape ok: …`），或**只能读到下界**的那些键（`shape unverified: …`） | 否 |
 | `absent` | 这个组装根本没有挂载该服务（例如无沙箱部署没有 `ctx.sandbox`） | 否 |
-| `failed` | 服务在，但**形状变了**——要包的方法不存在，安装抛错 | 是（`seam:` finding + `seam` 事件） |
+| `failed` | 服务在，但**形状已被证伪**——要包的方法不存在、参数位置确实移了、或容器不再是 `Map`；`detail` 以 `shape mismatch:` 开头 | 是（`seam:` finding + `seam` 事件） |
 
 `failed` 为什么必须是一个显式状态：`installRemoteSandbox` 等在服务形状不对时是 `throw` 的，
 而它跑在 `ctx.inject` 的回调里——不接住就是**插件激活异常**，一个上游改名会让整个插件下线，
 而不是只丢掉它支撑的那一个功能。`installSeam()` 把抛出改为记录 + 退化成 `undefined`（与
 「服务不存在」同一条降级路径），于是代价被限制在受影响的那项能力上，并且是可读的。
+
+**「形状」是第三件事，不能从「装上了」推出来。** 方法名还在、`typeof` 还是 `function`，
+不代表它还在读这个插件传的那个参数：`ctx.fs.writeText` 的第 5 个参数是 `sandboxPolicy`，
+`ctx.sandbox.confine` 的第 2 个是 policy，`ctx.sessionProjections.registrations` 必须是 `Map`。
+这些依赖在 `lib/core/host-shapes.js` 里成表（键形如 `fs.writeText.sandboxPolicy`，
+每项带 `service` / `probe` / `expect` / `detail`），由 `lib/core/seams.js` 的 `installSeam()` 在
+**安装之前**逐条探测：
+
+- 探测是**纯读**——只读函数对象的参数个数（`declaredParameters()`：源码可读时按声明数，
+  带默认值的参数照样计数；源码不可读时退到 `.length` 当**下界**），绝不为了探测调用一次真实方法；
+- 在安装前探测，是因为包装本身就是 `function (...args)`：装完再探，读到的是我们自己的
+  rest 参数，形状检查会变成自证。代价是形状被证伪时**什么都没装**——这正是想要的，
+  半装的接缝比没装更难查；
+- **证伪才拒绝**。真宿主上这条路径是常态而非例外：Cordis 把每个服务方法都包成带 `apply`
+  陷阱的 traceable Proxy，`Function.prototype.toString` 对普通类方法也只答
+  `[native code]`；而代理会转发 `.length`，所以「下界 ≥ 要求」能证明参数位存在，
+  「下界 < 要求」什么也证明不了（缺的那些可能是默认值）。于是 `mismatch` 必须是**确证**：
+  可读源码数出来少一位，或容器类型确实变了。读不到只是 `unprobeable`，接缝**照常安装**并在
+  `detail` 里写明 `shape unverified`。曾经把 `unprobeable` 当 `failed`：真宿主上 7 个接缝
+  全部「失败」、`node:fs` 桥没装，于是在远端工作区新建会话时宿主的 `mkdir` 落到本机，
+  报 `failed to ensure project directory "ssh://…"`。
+
+同一张表还生成测试替身：`tests/peer-stubs.mjs` 的 `FileSystem` 方法签名来自
+`HOST_SHAPES[...].stub`，所以替身不可能描述一个插件在真实宿主上会拒绝的参数个数；
+`tests/host-shapes-smoke.mjs` 再把每个键的 `ok` / `mismatch` / `unprobeable` 三态各驱动一遍。
 
 ## 工作区登记
 
@@ -477,7 +559,7 @@ const directorySchema = z.string().min(1).refine(isAbsolute).nullable()
 
 ### 1. 独立工具 `ssh_workspace_shell`
 
-`lib/shell.js`：`ShellManager` 按 `(别名, 会话名)` 维持一个 `sh -l` 的 SSH PTY
+`lib/surface/shell.js`：`ShellManager` 按 `(别名, 会话名)` 维持一个 `sh -l` 的 SSH PTY
 通道（`client.exec('sh -l', { pty: { cols, rows, term } })`），由
 `ssh_workspace_shell` 工具驱动。通道经 `engine.openChannel` 建立，因此
 `record.holds` 会钉住连接，空闲回收器不会在会话存活期间收走连接。
@@ -497,7 +579,7 @@ const directorySchema = z.string().min(1).refine(isAbsolute).nullable()
 
 ### 2. 接管 `ctx.subprocess.spawnTerminal`
 
-`lib/patch-terminal.js`：部署自带的持久 bash/pwsh 工具（`dsh-terminal-bash` 后端）
+`lib/patch/patch-terminal.js`：部署自带的持久 bash/pwsh 工具（`dsh-terminal-bash` 后端）
 最终经 `ctx.subprocess.spawnTerminal(spec)` 要一个 PTY，而那是**本机原语**。不接管
 时，`ssh://` 的 cwd 会让它要么失败、要么在本机对着一个只存在于远端的路径启动
 shell。接管后，`spec.cwd` 是 `ssh://` 就改开 SSH PTY 通道，返回满足后端契约的
@@ -529,7 +611,7 @@ shell。接管后，`spec.cwd` 是 `ssh://` 就改开 SSH PTY 通道，返回满
 于是菜单永远回答本机装了哪些 shell——远端独有的一支选不到，本机独有的选了也跑不
 起来（标签写 zsh、远端跑 sh）。
 
-`lib/remote-shells.js` 因此接管 `shells()` 本身：`ssh://` 会话问主机，本机会话原样
+`lib/surface/shell.js` 的下半因此接管 `shells()` 本身：`ssh://` 会话问主机，本机会话原样
 交给原方法。四点在实现里必须这么写：
 
 - **为什么是 own property，而不是新端点**。Cordis 的服务是 traceable proxy，赋值会
@@ -548,7 +630,7 @@ shell。接管后，`spec.cwd` 是 `ssh://` 就改开 SSH PTY 通道，返回满
   in-flight promise。
 - **缓存没有 TTL，失效只由连接代次驱动**。键是
   `alias` + NUL + `engine.generationOf(alias).generation`，代次只在成功连接时加一
-  （`lib/engine.js:873`），所以**重连就是唯一的自动刷新点**：新一代次重探一次，随后
+  （`lib/engine/engine.js:845`），所以**重连就是唯一的自动刷新点**：新一代次重探一次，随后
   `#retireOtherGenerations()` 把旧代次的条目清掉（否则每次重连都留一条，长时间跑下来
   会一直涨）。没有定时器、没有 `refresh` 开关，`ssh_workspace_status` 也不暴露它——
   半台主机的 shell 清单不值得为它扩大状态面。代价说清楚：**主机上装了新 shell 而连接
@@ -556,39 +638,110 @@ shell。接管后，`spec.cwd` 是 `ssh://` 就改开 SSH PTY 通道，返回满
   伴随重新登录），而反向的诱惑更容易出错：给 TTL 会把"一次探测"变成"每小时一次探测"，
   只换来"没断线时也能自愈"这一种情形。
   另一条边界同样有意：代次上升之前（连接已断、还没重连）**仍会答上一代次的答案**。
-  `generationOf` 里虽有 `connected` 字段（`lib/engine.js:428-430`），但它随连接状态反复
+  `generationOf` 里虽有 `connected` 字段（`lib/engine/engine.js:425`），但它随连接状态反复
   抖动，放进键里会把一次网络闪断放大成一次额外往返；而缓存里的每一行都是那台主机**真的
   报告过**的，此时选中它只会在打开终端时撞上连接错误——错误落在"主机连不上"这一类，
   不是谎报。
 - **启动侧只信任探测到的路径**。`spawnTerminal` 的查表是同步、只读已结算答案的：
   开一个终端不该顺带发一次往返。没探测过就是"没命中"，行为与今天完全一致。
 
-已知残留：宿主在请求没有 `shellPath` 时自己走 `resolveShell`，拿到的是**本机**路径。
-查表按家族匹配，所以本机默认 shell 是 bash 时那台主机上的 bash 照样会被启动；主机**没有**
-这个家族时才回落 `sh -l`。也就是说"不选 shell 直接开"会得到同家族的 shell，而不是远端
-自己的默认登录 shell——后者要替换 `resolveShell` 的语义（宿主内部函数，不是端点），
-故留作独立议题，不在这里顺手改。
+**已处理：未指定时取探测到的 `$SHELL`。** 宿主在没有 `shellPath` 时仍然
+自己走 `resolveShell` 拿到**本机**路径，但启动侧的解析顺序不再从那个 argv 出发，而是：
+
+1. argv[0] 与该主机已发现集合里的**某个路径完全相等** → 按那个路径启动（这是"用户在菜单里
+   点了一行"的唯一无歧义信号，菜单给的就是主机路径）；
+2. 否则取该主机的 `loginShell`（探测结果里 `$SHELL` 的那一行）→ `<loginShell> -l`；
+3. 都没有 → 退回家族匹配（本机默认是 bash 就起主机上的 bash）；
+4. 再没有 → `sh -l`。
+
+两步都只是读缓存（菜单打开过才有答案），**开终端仍然不发往返**；主机从未探测过时行为与
+以前逐字节相同。没有替换宿主 `resolveShell`——它继续给出本机路径，插件只把"没人选"
+这件事翻译成远端自己的默认。
 
 ## 本机 ↔ 远端传输
 
-`lib/transfer.js`：`transferFile` 双向分块（256 KiB）流式拷贝，字节不经过对话。
+`lib/transfer/transfer.js`：`transferFile` 双向分块（256 KiB）流式拷贝，字节不经过对话。
 上传**先写同级暂存名 `<目标>.dsh-up-<pid>-<ts>`，成功后 `publishRename` 发布**，
 因此目标在被替换前始终是旧内容或完整新内容；失败路径清掉暂存文件并按需保留
 目标原内容。下载读至 EOF 而不是依赖 stat 时的长度（传输期间变长的文件会被完整
-取回），本机同样先写暂存再 `rename`。`uploadTree` 递归上传本地目录，按名字排序
-保证进度顺序稳定。
+取回），本机同样先写暂存再 `rename`。
 
-单文件上限 1 GiB（`DEFAULT_MAX_BYTES`），超限直接拒绝而不是尝试分配。
+`lib/transfer/packed.js` 是目录传输的**快路选择器**，`uploadTree` / `downloadTree` 退为最后一级：
 
-浏览器端另有一条 `GET /download` 流式路由（`lib/routes.js`），把字节直接写进响应
+- **packed**（宿主有可用 `tar`）：上传时本机整棵树经 `tarStream` 打成一条流，边写边算 SHA-256，写进目标旁的 `.dsh-up-<token>.tar` 暂存，再由宿主自己的 `tar -xf` 解开；下载时 `execStream` 读 `tar -cf - -C <根> .`，边收边哈希，`tarEntries` 解到 `<目标>.dsh-down-<token>` 暂存目录，再按冲突策略逐个落位。成员与解包字节都有硬上限（20000 / `DEFAULT_MAX_BYTES * 4`），超限是**转移前**的拒绝；`refuse` 因此仍能在第一个字节之前失败。
+- **incremental**（没有 `tar`）：一条 `find <根> -type f -printf '%s %T@ %p\n'` 取远端身份（`大小:mtime 毫秒`），身份相同的文件不传。列出的形状不是预期时返回 `per-file` 而不是猜——`-printf` 是 GNU 专有，拿别的 `find` 输出去比 mtime 会跳过错文件。
+- **per-file**：原来的遍历，结果与之前逐字节相同。
+
+`transferTree` 是这三条路的前门，结果里的 `mode` 说明实际走了哪条；`resume` 在 packed 下不支持，回合结果用 `resumeSupported: false` 直说。`execStream`（`engine.js`）为下载提供「一个命令一个通道」的流：stdout 是真 `Readable`（背压生效）、stderr 只留尾窗、非零退出是结果而不是异常、没报退出状态必须 reject。
+
+单文件上限 1 GiB（`DEFAULT_MAX_BYTES`），超限直接拒绝而不是尝试分配。上限在传输**运行中**也守：
+`uploadFile` / `downloadFile` 的读写循环累计实际字节，一旦越过就 `abort` / `destroy`，而不是等到
+开始前那一次 `stat` 说了算——文件在检查后被追加、或远端报的大小不准，都不会突破上限。下载侧如果
+响应头已经发出，终止连接并记一条明确错误，不伪装成功。
+
+浏览器端另有一条 `GET /download` 流式路由（`lib/routes/transfers.js`），把字节直接写进响应
 而不是编码成 JSON：base64 会放大三分之一、且受 4 MiB 请求体上限约束，而下载的
-文件本来就可能远大于此。因为它不回答 JSON，所以不复用共享的 `guard()`，而是自己
+文件本来就可能远大于此。因为它不回答 JSON，所以不复用共享的 `guard()`，而是自己它同时是**预览的字节通道**：`inline=1` 时返回真实 media type 并支持单区间 `Range`（206/416，窗口上限 16 MiB），客户端因此能把图片、音视频与 PDF 直接喂给 `<img>/<video>/<audio>/<embed>`；`inline` 之外仍走体积围栏，保存的语义没有被预览放松。
+
+**活动内容不按调用方说的来**：`lib/routes/byte-range.js` 的 `contentPolicyFor()` 是两条出口
+（`/download` 与 `/html`）共用的唯一判定点。`ACTIVE_TYPES`（`text/html`、`application/xhtml+xml`、
+`image/svg+xml`、`text/xml`、`application/xml`、`text/javascript`、`application/javascript`、
+`application/ecmascript`、`text/ecmascript`，以及任何 `+xml` 后缀）与 `ACTIVE_EXTENSIONS`
+（`html` `htm` `xhtml` `svg` `xml` `xsl` `xslt` `js` `mjs` `cjs`）任一命中，就不能 `inline`——
+即使调用方在查询串里声明了别的 `type`。理由是这些内容会与插件的管理路由**同源**执行：工作区里
+谁写进一个 HTML，预览时就拿到了调用 `/hosts` `/status` 的身份。显式 HTML 预览加 `SANDBOX_CSP`
+（`sandbox; default-src 'none'; img-src * data: blob:; …`），`nosniff` 始终保留。
 重新施加回环来源 + `Host` 头双重校验，并只接受 GET。
 
+## 目录选择器：一轮往返的列表与跟随输入的路径栏
+
+两个 picker（`DirectoryBrowser` 与 `RemoteWorkspaceDialog`）以前各要一份列表：
+`sftp.readdir` 每条都带 attrs，服务器要逐条 `lstat`。小目录是两三个往返，共享 `/tmp`
+这种几万条的地方就变成几千次 stat 加几十个 READDIR 包——在 300 ms 链路上 25 000 条
+30 s 都不返回，而同机 `ls` 只要 44 ms。选择器**只要名字，而且只要目录**，于是列表改走
+`engine.exec` 的一次命令（`lib/routes/entries.js` 的 `dirsListingCommand`）：`ls -1ap` 过一层
+`awk`，**上限在远端就生效**（大目录最多只传 `limit` 个名字），同一轮里 `pwd -P` 解析
+登录目录、`test -w` 报可写性。
+
+三条设计约束：
+
+- **stdout 只走名字，stderr 只走一行标记**（`__dsh_ssh_ws_dirs__ <total> <w> <dir>`）。
+  目录名可以和状态行一模一样，所以两者不能共用流；`ls` 的报错被命令丢弃，标记行是解析器
+  唯一接受的东西。
+- **任何形状不符都回退 SFTP**：非 POSIX 登录 shell、缺 `awk`、目录不可读、退出码非 0、
+  名字数 ≠ `min(total, limit)`、名字数 > 总数、回显路径非绝对、脚本自己打的 `fallback`
+  行——全部 `null`。这是优化，不是第二套实现；解析器一旦开始猜，两种列法就会悄悄分叉。
+- **类型由 `ls -p` 的尾斜杠给出，不由解析器猜**：只认以 `/` 结尾的行，文件、符号链接与
+  `./` / `../` 都被排除。选择器要的是「能进哪」，多列一批进不去的名字只是把它们混进同一
+  个上限里。
+
+`/ls` 因此多一个开关：`dirs=1`（只要目录），非 `1` 一律 400。成功就走快路径返回
+（`entries` 只有 `name` 与 `type: 'directory'`，`size` 与 `mtime` 填 0——选择器从来没显示过
+目录行的大小），失败落回原来的 SFTP 分支。`uploadable` 提成 `isUploadable` 供两条路径
+复用，仍与上传路由用同一份 `writeFenceRoots`。
+
+**审计**：这条 exec 带 `audit: false`。它是一次界面读取，和 `sftp.readdir` 同性质，而
+后者从来不在审计环里；记进去会让面板每敲一个键多出一条多行脚本，把用户真正跑过的
+命令冲走。
+
+客户端半边（`lib/client/client.js`）把这套东西交给一个 hook 和一个纯函数：
+
+- `draftDirectoryTarget(draft, currentDir)` 把输入读成「列哪个目录、按什么收窄、要不要问」：
+  同目录内的前缀 `refresh: false`（只本地收窄，零往返）；带尾斜杠的路径 `refresh: true`
+  （停顿后列它）；非绝对路径 `null`（什么都不做，半删掉前导 `/` 不会把对话框清空）。
+- **尾斜杠就是「在目录里」**：导航后草稿写成 `/raid/`，删掉斜杠意味着回父目录并按 `raid`
+  过滤。没有这条约定，`/raid/` 与 `/raid` 是同一个字符串，输入框分不清「我在里面」与
+  「我在拼它」。
+- `usePathDraftPreview` 只在 `refresh` 时 `setTimeout(PATH_PREVIEW_DEBOUNCE_MS = 200)` 后
+  发一次 `loadDir(dir, { preview: true })`，卸载/草稿变化时 `clearTimeout`。预览分支不写
+  输入框、不先清空列表（失败时旧行还在），并且**只在主机答完后**才 publish `path`——
+  所以「挂载此目录」永远指向一个真实存在的目录，而不是还在拼写的字符串。
+- 输入框**删掉了 `onBlur` 复位**：这个 picker 用双击进入，第一下点击已经让输入框失焦，
+  在那里取消过滤会让行在两次点击之间移位。
 ## 能力探测与推送式变更监视
 
 `engine.probeCapabilities(alias)` 用一次 `command -v` 往返探测 `rg` / `git` /
-`inotifywait`，每个标记只在工具存在时打印，末尾打一个完成标记——**没有完成标记
+`inotifywait` / `sha256sum` / `tar`，每个标记只在工具存在时打印，末尾打一个完成标记——**没有完成标记
 的应答一律按"未知"处理**，不会把一次异常应答误报成"工具缺失"。结果按别名缓存
 在 `engine.capabilities`，连接关闭（`closeRecord`）时失效，所以重连后会重新探测。
 只有"至少一项已确定"的结果才入缓存，避免一次坏探测污染整个会话。
@@ -604,9 +757,42 @@ shell。接管后，`spec.cwd` 是 `ssh://` 就改开 SSH PTY 通道，返回满
 目录目标加 `-r`（与本地递归 watcher 对齐），文件目标不加（`inotifywait` 对文件
 加 `-r` 会被拒绝），因此先 stat 判断目标是文件还是目录。
 
+## 远端技能发现（`lib/surface/remote-skills.js`）
+
+`ctx.skills.registerProvider()` 是宿主提供的唯一入口：注册一个 provider，`list()` 回答「这个工作区有哪些
+技能」，`get()` 回答「把某一个的正文给我」。本插件注册的是 `ssh-workspace-remote-skills`，
+rank **250**——夹在项目级（100 / 200）与用户级（400 / 500）之间，所以同名的远端技能压过用户级、
+让位给项目级。rank 250 与宿主的 `RUNTIME_RANK` 撞号是**有意**的：同层并列时 runtime provider 排前。
+
+三处不能复用宿主代码，各有具体原因：
+
+- **不能复用 `discoverRoot`**：它用 `node:path.join` 拼 `SKILL.md`。Windows 上
+  `join('ssh://box/data/proj/.agents/skills/x', 'SKILL.md')` 得到
+  `.\ssh:\box\data\proj\.agents\skills\x\SKILL.md`，`isRemotePath()` 认不出（只认 `ssh://` 前缀），
+  于是落到本机后端、ENOENT、候选被**静默丢弃**——目录型远端技能在 Windows 上一个都发现不了，且没有任何
+  报错。本模块自建发现循环，路径全程 `normalizeRemotePath` / `formatRemotePath`，测试钉住 locator 里
+  不出现反斜杠。
+- **不能复用宿主的 frontmatter 解析**：`parseFrontmatter` 是宿主包的私有函数，而本插件只依赖 `ssh2`。
+  自写一个**子集**解析器（标量、布尔、一层嵌套、块标量），比引入 YAML 依赖更小，也比「猜」更安全：
+  认不出的行跳过，旧拼写（`modelInvocable` 等）直接判定不是技能。
+- **不能指望宿主替我们过滤**：`validateCandidate` 在 `provider.list()` 的 `try` **之外**且是 `throw`，
+  一个非法候选会让整个会话的技能目录读取失败、本地技能一起消失。所以非法名字 / 空描述 / 非法
+  `invocation` 在 `list()` 返回前就被滤掉。
+
+读取路径的围栏是**我们自己的**：`remote-fs.js` 里 `assertWithinRemoteRoots` 只被 `#assertWritable`
+调用，`readText` 只判「工作区是否被停用」。因此 `get()` 每次加载正文前先 `assertFencedRealpath`
+（`verb: 'read'`、`includeLeaf: true`），远端被种下的符号链接不会把读取带出已挂载的根；拒绝发生在
+读字节之前。
+
+失败语义分两层：单个根读失败、超时、条目数超限 → `complete: false` 且保留已读到的候选，宿主据此
+**不缓存**这一趟；`list()` 整体抛错 → 同样不缓存，并记一条 `degraded` 诊断。只有「没开启」「主机不在
+白名单」「cwd 不在已挂载根内」「根不存在」四种情况是**完整的空答案**，而且前三种**一次 SSH 操作都不发**。
+
+`remote-fs.js` 的 `stat`/`open`/`read`/`close` 由本模块经导出助手调用，SFTP 通道走
+`engine.withSftp(alias, fn, { kind: 'read' })`，与其他读路径共用连接池与重连。
 ## 引擎与连接模型
 
-`lib/engine.js`：每个别名一条 ssh2 长连接 + 一个 SFTP 通道（常开）——文件
+`lib/engine/engine.js`：每个别名一条 ssh2 长连接 + 一个 SFTP 通道（常开）——文件
 系统后端一次工具调用会发很多小操作；远程命令在同一连接上另开 exec 通道。
 大文件流式读取（`streamText`，预览与 read 工具）走**按需打开的第二条 SFTP
 通道**（`engine.streamChannel`），传输期间统计、目录列表与变更监视仍走常开
@@ -617,13 +803,13 @@ shell。接管后，`spec.cwd` 是 `ssh://` 就改开 SSH PTY 通道，返回满
 | --- | --- | --- |
 | 连接超时 | 15s | `engine.connectTimeoutMs` |
 | keepalive | 15s | `engine.keepaliveIntervalMs` |
-| 空闲回收 | 30 分钟（sweeper 每 60s 扫一遍，有请求在飞不回收；**连接开关打开过的主机豁免**，见 `addKeepAliveCheck`） | `engine.idleTimeoutMs` / `engine.sweepIntervalMs` |
-| 主机变更 | `forget(alias)` 丢弃旧连接，下次操作按新配置重连；连接开关打开过的主机由后台循环按新配置重拨 | — |
+| 空闲回收 | 30 分钟（sweeper 每 60s 扫一遍，有请求在飞不回收） | `engine.idleTimeoutMs` / `engine.sweepIntervalMs` |
+| 主机变更 | `forget(alias)` 丢弃旧连接，下次操作按新配置重连 | — |
 | 主动断开 | `hosts/disconnect` 先 `savedForwards.closeAlias(alias)`（逐条走 `closeById`，与端口行「断开」同一条路径）再 `forget(alias)`，响应 `closedForwards` 报告拆了几条隧道 | — |
-| 测试连接 | `test` 连一次即 `forget(alias)` 释放（被转发的 `holds` 钉住时不释放） | — |
+| 测试连接 | `test` 连一次即 `forget(alias)` 释放（被转发的 `holds` 钉住时不释放）；请求带 `form` 时走**探针**分支：`store.descriptorForForm(form)` 构造描述符（空口令沿用已存凭据），`engine.probeDescriptor` 拨通即 `destroy()` —— 不写存储、不入连接池、不触发重连；主机密钥只**比对**不 pin（TOFU 由真正的连接完成，探针留下的别名可能只是「(unsaved host)」） | — |
 | 后台重连 | 1s 起指数退避、60s 封顶、默认不限次数 | `engine.reconnect.baseDelayMs` / `maxDelayMs` / `maxAttempts` / `jitter`（`false` 关闭） |
 
-### 后台重连（`lib/reconnect.js`）
+### 后台重连（`lib/engine/reconnect.js`）
 
 每个别名一台小状态机，由**连接意外关闭**驱动，不依赖「下一次操作」：
 
@@ -631,10 +817,9 @@ shell。接管后，`spec.cwd` 是 `ssh://` 就改开 SSH PTY 通道，返回满
   `sweep`、被替换的记录——都先摘池再 `end()`，所以「还在池里」等价于「不是我们关的」）。
   前台操作连接失败时也会把别名交给它，这是合盖唤醒后最常见的路径。
 - **停止规则比延迟阶梯更重要**：每次尝试前重新问 `#isWanted(alias)`——已挂载根、
-  `holds > 0`、或注册的额外谓词（`addWantedCheck`，目前是「该主机有 `enabled` 的保存转发」），
-  以及**连接开关打开过的主机**（`addKeepAliveCheck`，见下）。三者皆无就停，所以卸载最后一个
-  工作区不会被后台拨号。不可恢复的错误（未知别名、读不到私钥、主机密钥不匹配）标记 `fatal`
-  后立刻停止，不每分钟重复同一个失败。
+  `holds > 0`、或注册的额外谓词（`addWantedCheck`，目前是「该主机有 `enabled` 的保存转发」）。
+  三者皆无就停，所以卸载最后一个工作区不会被后台拨号。不可恢复的错误（未知别名、
+  读不到私钥、主机密钥不匹配）标记 `fatal` 后立刻停止，不每分钟重复同一个失败。
 - **恢复消费者**：`onReconnected` 只由后台循环调用（前台 `acquire` 不调用，否则每次首次连接
   都像一次恢复而重开用户关掉的隧道），当前用途是重开该主机 `enabled` 的保存转发；文件系统
   seam 与持久 shell 在下次使用时自行重连。
@@ -642,59 +827,41 @@ shell。接管后，`spec.cwd` 是 `ssh://` 就改开 SSH PTY 通道，返回满
   冲掉 40 条环形缓冲），状态经 `ssh_workspace_status` 的 `reconnecting` 字段与面板卡片暴露；
   `POST /hosts/reconnect` 跳过等待立即尝试。
 
-### 启动自动连接（`lib/host-intent.js`）
+### 主机硬停用（`lib/hosts/disable.js` + `engine.disabledHosts`）
 
-面板的连接开关是**持久意图**，不是一次性的命令：`/hosts/reconnect` 先把它写进 store 的顶层
-`autoConnect` 数组再拨号（`~/.ssh/config` 主机也记，所以数组在顶层而不是条目字段），
-`/hosts/disconnect` 先清除它再拆卸——顺序是刻意的，写盘失败时请求失败、连接原样保留，
-绝不会出现「按钮说断了、下次启动又连回来」。
+「停用主机」不是一个 UI 状态，而是一道**准入闸门加一次拆除**。闸门在引擎里：
+`disabledHosts: Set<alias>`，`acquire` / `probeDescriptor` / `exec` / `openChannel` 一进来就
+`assertHostEnabled(alias)`，被拒的一次 `exec` 仍写审计（`refused: true`）——否则「为什么这条命令
+没跑」在审计里会是一片空白。拆除在 `HostDisabler.disable(alias)`：**先持久化**——存储主机写
+`enabled:false`，`~/.ssh/config` 主机写 store 顶层的 `disabledAliases` 数组（那个文件永远不被改写）——
+（写失败就整体失败，不动任何东西），**再关闸**，然后按「在途命令 abort → 池化连接 forget →
+持久 shell → 正/反向转发 → 变更监视 → 远端终端」收尾。顺序不是风格问题：闸门必须早于拆除，
+否则后台重连能在这几步之间重新拨上；池化连接必须最后丢，因为前面每一步都可能还要用它道别。
+`enable(alias)` 只持久化并开闸，**不拨号**——开关是权限，拨号是另一件事。两类主机的差别只在
+持久化的位置：路由先确认别名确实在 `/hosts` 的列表里（否则 404，免得把拼错的别名记成永久停用），
+其余闸门与拆除完全同路。
 
-插件激活时 `HostIntent.restore()` 在稍后的 tick 上串行重连这些别名，与已存隧道的
-`SavedForwardManager.autoStart()` 同一个形状：不阻塞激活、单个失败不中断其余；失败由
-`acquire` 自己的前台失败路径交给后台循环（`noteLost`，fatal 配置错误除外）。**刻意不用**
-调度器的 `retryNow`：它成功时会跑恢复钩子，也就是在启动时重开该主机的已存隧道——那会
-绕过面板「启动时自动开启隧道」这个总开关，而「主机保持连接」与「隧道自动恢复」是两件事。
+`HostDisabler` 的协作者全部由构造参数注入（shells / forwards / watches / terminals 可为 getter，
+因为终端路由是后建的），所以 `host-disable-smoke` 能用假 manager 驱动整场编排，也能断言
+「某个 manager 抛错不阻断其余拆除」。会话与工作区属于宿主，插件不关它们，只在客户端按
+`/status.disabledHosts` 置灰。
 
-面板那一半靠 `/status` 里的两个字段兑现「开关是意图」：`autoConnect` 是存储里的
-别名列表（开关的 `aria-checked` / 外观由「已连接 **或** 在列表里」决定），`connecting` 是
-**正在拨号**的别名——恢复队列（`HostIntent.pendingAliases()`）与引擎的在飞连接
-（`engine.acquiring`）的并集，所以 DSH 刚启动、握手仍在进行时，开关已经是开的、状态行是
-「连接中…」，而不是显示成「关着 / 未连接」，让人以为设置丢了。恢复期间被用户关掉的主机在
-每轮拨号前重读一次意图（`has(alias)`），不会被这次 pass 顺手连上；断开路由也会先等这次
-在飞的 `acquire` 落定再收尾，避免「刚关掉又被同一个尝试连回来」。
+### 命令审计的落盘与终端捕获（`lib/engine/command-log.js`、`lib/patch/terminal-typing.js`）
 
-**两条「添加」入口都走同一条意图通道**：`/hosts/save` 新建条目时用
-`HostConfigStore#create(payload, { autoConnect: true })`、`/hosts/import` 添加成员时用
-`setSshConfigImport(alias, true, { autoConnect: true })`，把条目（或成员关系）与
-`autoConnect` 写进**同一次文档写入**（同一个锁、同一次原子替换）——分两次写会留下「主机已
-在列表里、下次启动却不会连回来」的窗口，第二次写失败时还会留下永久的半状态。写入成功后同一个请求
-`connectAddedHost()` 立即用 `acquire` 拨号并**不等待握手**（不可达的主机不该让「添加」变成
-卡住），失败由 `acquire` 交给后台循环（意图让它算「还有人要」），fatal 的失败（主机密钥被拒、
-描述符坏掉）单独记一条 `degraded` 事件——否则自动拨号的失败会是本插件里唯一没有任何痕迹的
-一类。刻意不用 `retryNow`，理由与恢复段相同：它成功会跑恢复钩子，等于绕开「启动时自动开启
-隧道」总开关。**编辑**已有主机不会碰开关：改名 / 改备注 / 换密钥不该把用户刻意关掉的主机
-偷偷连上。
+审计环本身是内存里的（`CommandAudit`，见 engine.js 底部），重启即空。落盘是它的**外围**，
+刻意不写在环里：环只管「有没有记到、有没有边界」，写入器订阅 `audit.onChange`，500 ms 防抖后
+把整份文档原子替换。四条上界各管一层——条数由保留条数设置（1–2000，默认 200，`setCapacity`
+一处生效）、字段在**写入时**就截断（读回时也走同一组边界检查，文件是外部输入）、脱敏只在两条出口做（诊断文本与支持包）、
+输出从不记录、文档 512 KB 封顶（超了丢最旧）。写入失败只记为环外的一次 warn：
+一份日志不能让它描述的那条命令失败。
 
-**失败也要有地方说**：一次失败的拨号既不留下池化记录，fatal 的那一类也不武装重试行，面板
-手里就只剩「未连接」——读起来像「从没试过」，而「添加后自动连接失败」正好落在这个缝里。
-所以引擎记住每个别名最后一次失败的尝试（`SshWorkspaceEngine#failures`，成功连接或
-`forget` 时清除），`/status` 用 `failures` 下发；卡片据此显示**红点 +「连接失败」**，原因以
-红字列在行下。后台重试的倒计时写在旁边（`重连中（第 N 次…）`），不再取代失败本身——旧的
-「重连已停止」「已断开」两个文案就是失败的两个阶段，一并并入。主动断开走 `forget`，失败
-记录跟着清掉，卡片回到「未连接」。
-
-**开关关着的主机不显示失败**：开关的关闭是「这台主机现在不该连着」的声明，所以未启用的
-卡片一律是「未连接」（灰点）——引擎里记着的失败、遗留的重试行、断掉的 socket 都不参与渲染
-（配置消失这类信息留在悬停提示里）。只有打开开关的主机才谈得上「连没连上」，这是「开关
-显示意图、状态行显示事实」的一半：没有意图时，事实就只有「未连接」。
-
-同一个谓词注册为 `engine.addKeepAliveCheck()`，这让「连接开关打开过」同时回答两个问题：
-
-- `#isWanted` → 掉线后值得重拨（否则没有挂载根 / 转发的空闲连接没人替它说话，循环会停）；
-- `sweep()` → 空闲回收跳过它（只写进 `#isWanted` 是不够的：连接会在 30 分钟无操作后被
-  回收，而回收是**主动**路径，不会武装重连循环，重启恢复等于白做）。
-
-（旧版本条目级的 `enabled`——能否用来创建新工作区——已停用：一台主机能否使用只看连接开关。）
+终端捕获是审计的**第四个通道**，也是最不精确的一个。PTY 只有字节流，没有「命令行」，
+所以 `terminal-typing.js` 用一个小状态机把击键重建成行：可打印字符累积、退格/Ctrl-U 删、
+Ctrl-C 丢弃、回车成条，CSI/SS3 与 OSC 序列整体跳过（否则方向键会把 `[A` 敲进命令）。
+它明确**不是行编辑器模拟器**，所以 Tab 补全、历史展开、here-doc 都只是近似；
+`exitCode` 记 null 而不是 0，因为一次击键没有状态。馈入点在
+`RemoteTerminalHandle.write()` 的通道接受**之后**——被模式闸门拒绝的字节没有到达远端，
+不应出现在「跑过什么」里。
 
 **连接与转发的方向性是单向的**，且两个方向都有测试守着：
 
@@ -711,7 +878,7 @@ shell。接管后，`spec.cwd` 是 `ssh://` 就改开 SSH PTY 通道，返回满
 
 ## peer 解析
 
-`lib/peers.js` 的 `requirePeer` 依次尝试（结果按包名记忆化）：
+`lib/core/peers.js` 的 `requirePeer` 依次尝试（结果按包名记忆化）：
 
 1. 本包自己的 `node_modules`（profile 安装时即 profile 的依赖树）；
 2. `DSH_PEER_ROOT`（可用路径分隔符列多个，测试或临时依赖树用）；
@@ -722,30 +889,43 @@ shell。接管后，`spec.cwd` 是 `ssh://` 就改开 SSH PTY 通道，返回满
    `app.asar.unpacked/dsh/node_modules`（由 `process.resourcesPath` /
    `execPath` 推出；普通 Node 下这些路径不存在，探测即跳过）。
 
+## 公共契约层（FF/22 阶段 1 / 2.1）
+
+路由不再各自拼装路径围栏：`lib/routes/boundary.js` 是本机 read/source/destination 与远端 read realpath 的唯一入口，transfer、view、text 路由都从这里取。字节窗口抽到 `lib/core/byte-window.js`，shell 与 subprocess 共用同一份 `total / windowStart / lossy` 语义。
+
+存储侧把重复的协议收回 core：`lib/core/file-lock.js` 提供 fail-closed 的跨进程锁（owner token、超时不写入、过期锁只报错不自动删除），`lib/core/atomic-write.js` 提供随机暂存名 + rename 的原子替换。HostStore 与 `CommandLog` 都走这两个模块；`update()` 的读-改-写仍在锁内。
+
+客户端行操作由 `createOperationController`（`client.kernel.js`）持有局部 id 与 AbortSignal；旧任务只能在 `isCurrent()` 为真时更新界面。
+
+传输统一由 `selectTreeBackend()` 描述 packed / incremental / per-file 后端（probe、uploadTree、downloadTree、run、abort），`transferTree` 只是兼容前门。文件写入通过 `lib/engine/operation-journal.js` 记录：开始时写 `prepared`，结束时写结果并删文件；启动时残留的 `prepared` 转为 `unknown`，`/status.operations` 可读。Markdown 预览在文档超过 64 KiB 时把解析交给 `client.markdown-worker.js`，worker 启动、消息或超时失败都回退到受限的同步解析。
+
 ## 客户端半边
 
-`lib/client.js` 是手写的单文件包（无构建步骤），由 DSH 客户端加载器执行：
+`lib/client/client.js` 是手写的主包（无构建步骤），由 DSH 客户端加载器执行；十八个
+`client.<name>.js` chunk 与它同目录（1 份启动清单 `client.chunks.js`、七个启动期取回、
+一个在 `apply` 里取回、九个按需 `require.async`，另有一个构建产物 `client.editor-engine.js`）：
 
 - 通过 `slots` 挂「远程工作区」面板、「添加工作区」锚定菜单（以
   `priority: -100` 遮蔽原生 `directoryFlow` 双入口）与远端目录对话框；
 - 工作区标记是 **DOM 装饰**：不删改 React 节点，隐藏原生文件夹图标、
   插入自有 `svg[data-sshwsp-mark]`，MutationObserver 自愈重扫；
-- 与宿主通信走 34 条路由（前缀 `/api/dsh-ssh-workspace/`）：
+- 与宿主通信走 43 条路由（前缀 `/api/dsh-ssh-workspace/`）：
   `hosts`、`hosts/save`、`hosts/delete`、`hosts/forget-key`、
-  `hosts/disconnect`、`hosts/reconnect`、`test`、`ls`、`git-history`、`status`、`mount`、
+  `hosts/disconnect`、`hosts/reconnect`、`hosts/intent`、`hosts/toggle`、`test`、`ls`、`git-history`、`status`、`mount`、
   `unmount`、`enable`、`forward`、`unforward`、`forward/save`、
   `forward/toggle`、`forward/delete`、`forward/remember`、`forward/probe`、
-  `forward/settings`、`transfer`、`download`、`download-tree`、`upload`、
-  `upload-chunk`、`rename`、`delete`、`mkdir`、`mutation-policy`、
-  `self-check`、`support-bundle`、`passthrough-settings`。
+  `forward/settings`、`transfer`、`download`、`download-tree`、`html`（一份文档，相对引用改写成字节路由 URL）、`upload`、
+  `upload-chunk`、`rename`、`delete`、`mkdir`、`create-file`、`mutation-policy`、
+  `read-text`、`write-text`、`edit-text`、`self-check`、`support-bundle`、
+  `passthrough-settings`、`preferences`、`audit`、`audit/settings`。
   路由只服务**回环请求**：除 `remoteAddress`
   回环外，还要求 `Host` 头精确为本机监听端口的 `localhost` / `127.0.0.1` /
   `[::1]` 三种拼写之一，否则 403——仅凭回环地址挡不住 DNS rebinding（页面
   可把自己的域名解析到 127.0.0.1 从而同源访问），Host 校验把这条路堵死；
   反向代理 / 自定义域名访问会被一并拒绝（预期行为）。
 - POST 路由（`hosts/save`、`hosts/delete`、`hosts/forget-key`、
-  `hosts/disconnect`、`hosts/reconnect`、`test`、`mount`、`unmount`、`enable`、
-  转发七条、`transfer`）额外要求
+  `hosts/disconnect`、`hosts/reconnect`、`hosts/intent`、`hosts/toggle`、`test`、`mount`、`unmount`、`enable`、
+  转发七条、`preferences`、`audit/settings`、`transfer`）额外要求
   `content-type: application/json`，否则 415：
   跨站 HTML 表单只能发 `text/plain` / `urlencoded` / `multipart`，且
   `text/plain` 可伪造出合法 JSON 体，靠内容类型就能把整类跨站写请求挡在
@@ -761,6 +941,10 @@ shell。接管后，`spec.cwd` 是 `ssh://` 就改开 SSH PTY 通道，返回满
 - **停用围栏**横跨所有缝：`engine.disabledWorkspaces` 是唯一真相，
   `ctx.fs`、内建 fs 桥、`ctx.shell`、`ctx.subprocess`、终端接管层与
   `transfer` / `download` / `upload` 在建立连接之前统一拒绝。
+  判据是 `isDetachedTarget(disabled, served, …)`（`lib/core/protocol.js`）：只有在
+  **没有任何仍在服务的根覆盖它**时才算被停用。所以「父目录已挂载、子目录曾被单独挂载又
+  停用」这种嵌套不会把父目录的树弄坏——那条路径仍由父根服务；反之停用的父目录下、
+  已挂载的子目录也照常可用。
   详见 [features.md](./features.md) 的「工作区」一节。
 
 ## 相关

@@ -23,7 +23,7 @@
  * can see `usePathDraftPreview` and cannot see whether it schedules a listing,
  * whether it narrows without one, or whether the settled state re-lists its
  * parent forever. So the shipped helpers and the shipped hook are lifted out of
- * `lib/client.js` by brace matching and driven by a minimal hooks runtime with
+ * `lib/client/client.js` by brace matching and driven by a minimal hooks runtime with
  * a fake clock. The assertions are about the calls the hook makes, and the
  * negative control proves the calls section can fail.
  *
@@ -38,13 +38,14 @@
  * Run: node tests/path-preview-smoke.mjs
  */
 
-import { readFileSync } from 'node:fs'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { endOfBlock } from './support/toast-dom.mjs'
+import { clientSource } from './support/client-source.mjs'
 
 const here = path.dirname(fileURLToPath(import.meta.url))
-const source = readFileSync(path.join(here, '..', 'lib', 'client.js'), 'utf8')
+const pluginRoot = path.resolve(here, '..')
+const source = clientSource(pluginRoot)
 
 let passed = 0
 const failures = []
@@ -75,7 +76,6 @@ function liftFunction (name) {
 const debounceMatch = /const PATH_PREVIEW_DEBOUNCE_MS = (\d+)/u.exec(source)
 if (debounceMatch === null) throw new Error('client.js no longer defines PATH_PREVIEW_DEBOUNCE_MS')
 const DEBOUNCE = Number(debounceMatch[1])
-const RemoteHostPicker = Symbol('RemoteHostPicker')
 
 const HELPERS = ['draftDirectoryTarget', 'directoryPath', 'directoryDraft', 'narrowDirectoryEntries', 'childDirectoryPath']
 const HOOK = liftFunction('usePathDraftPreview')
@@ -301,15 +301,18 @@ function makePicker ({ factory, dir, rows }) {
  * @param {object} options - the scenario.
  * @param {string} options.name - `DirectoryBrowser` or `RemoteWorkspaceDialog`.
  * @param {object} options.props - the props the owner passes.
- * @param {object} [options.hostListing] - the SSH host listing fixture.
- * @param {object[]} [options.connections] - the active connection fixture.
  * @returns {object} the driver.
  */
-function makeDialog ({ name, props, hostListing, connections }) {
+function makeDialog ({ name, props, showFiles = false, hosts, connections }) {
   const hooks = makeHooks()
   const clock = makeClock()
   const requests = []
-  const HOME_ROWS = [{ name: 'Documents', type: 'directory' }, { name: 'projects', type: 'directory' }, { name: 'notes.txt', type: 'file' }]
+  // POST bodies, so "what did the button actually send" is observable rather than
+  // inferred from the rendered state.
+  const posts = []
+  // What the server answers for `dirs=1`: directories only. A file in here would
+  // be a fixture the real route cannot produce.
+  const HOME_ROWS = [{ name: 'Documents', type: 'directory' }, { name: 'projects', type: 'directory' }]
   let tree = null
 
   const jsx = (type, nodeProps) => ({ type, props: nodeProps ?? {} })
@@ -318,26 +321,43 @@ function makeDialog ({ name, props, hostListing, connections }) {
     backdropDismiss: () => ({}),
     useDialogA11y: () => ({ props: {}, titleId: 'dialog-title', bodyRef: { current: null } }),
     t: (key) => key,
-    API: { ls: '/ls', mount: '/mount', hosts: '/hosts', status: '/status' },
+    API: { ls: '/ls', mount: '/mount', hosts: '/hosts', status: '/status', hostImport: '/hosts/import', hostSave: '/hosts/save', test: '/test' },
     BROWSE_LIST_LIMIT: 2000,
     FolderIcon: function FolderIcon () {},
     FileIcon: function FileIcon () {},
-    RemoteHostPicker,
+    pickerShowsFiles: () => showFiles,
+    ServerIcon: function ServerIcon () {},
+    RemoteHostPicker: function RemoteHostPicker () {},
+    GlobeIcon: function GlobeIcon () {},
+    // The host select wears the plugin's own remote mark rather than a globe.
+    RemoteMarkIcon: function RemoteMarkIcon () {},
     ArrowLeftIcon: function ArrowLeftIcon () {},
     CloseIcon: function CloseIcon () {},
     capabilityNotes: () => [],
     refreshRemoteWorkspaceMarks: () => {},
     fetchJson: async (url, init) => {
-      if (init?.method === 'POST') return { ok: true, workspacePath: 'ssh://box/home/me' }
-      if (url === '/hosts') return hostListing
-      if (url === '/status') return { connections }
+      if (init?.method === 'POST') {
+        posts.push(JSON.parse(init.body))
+        return { ok: true, workspacePath: 'ssh://box/home/me' }
+      }
+      if (url === '/hosts' || url === '/hosts?includeConfig=1') return {
+        hosts: (hosts ?? [
+          { alias: 'disabled', source: 'store', enabled: false },
+          { alias: 'offline', source: 'store' },
+          { alias: 'box', source: 'store' },
+          { alias: 'other', source: 'ssh-config' },
+        ]).filter(host => host.source === 'store' || host.alias === 'other' || url === '/hosts?includeConfig=1'),
+        importedAliases: ['other'],
+      }
+      if (url === '/status') return { connections: connections ?? ['disabled', 'box', 'other'].map(alias => ({ alias, state: 'connected' })) }
       requests.push(url)
       const match = /[?&]path=([^&]*)/u.exec(url)
       const target = match === null ? '/home/me' : decodeURIComponent(match[1])
       if (target === '/home/me/nope') throw new Error('No such file')
       return {
         path: target,
-        entries: target === '/home/me/projects' ? [{ name: 'src', type: 'directory' }] : HOME_ROWS,
+        entries: target === '/home/me/projects' ? [{ name: 'src', type: 'directory' }]
+          : url.includes('dirs=1') ? HOME_ROWS : [{ name: 'README.md', type: 'file' }, ...HOME_ROWS],
         total: 1,
         truncated: false,
         writable: true,
@@ -345,7 +365,7 @@ function makeDialog ({ name, props, hostListing, connections }) {
     },
   }
 
-  const parts = [...HELPERS, 'compareListingEntries', 'usePathDraftPreview', 'sshHostChoices', name].map(liftFunction)
+  const parts = [...HELPERS, 'usePathDraftPreview', 'sortPickerEntries', 'sshHostChoices', name].map(liftFunction)
   // eslint-disable-next-line no-new-func
   const Component = new Function(
     'React', 'setTimeout', 'clearTimeout', 'jsx', 'jsxs', 'PATH_PREVIEW_DEBOUNCE_MS', ...Object.keys(stubs),
@@ -397,12 +417,28 @@ function makeDialog ({ name, props, hostListing, connections }) {
 
   return {
     requests,
+    posts,
     pump,
     settle,
     input,
     rows,
     texts,
     find: (predicate) => findAll(tree).find(predicate),
+    rowNode: (name) => findAll(tree).find((node) => node.type === 'button' &&
+      String(node.props.className).includes('sshwsp-entry-dir') && node.props.children[1].props.children === name),
+    /** One pointer click on a row: `detail` 1 is a mouse click, 0 a keyboard one. */
+    clickRow (name, detail = 1) {
+      const node = findAll(tree).find((candidate) => candidate.type === 'button' &&
+        String(candidate.props.className).includes('sshwsp-entry-dir') && candidate.props.children[1].props.children === name)
+      node.props.onClick({ detail })
+      return pump()
+    },
+    enterRow (name) {
+      const node = findAll(tree).find((candidate) => candidate.type === 'button' &&
+        String(candidate.props.className).includes('sshwsp-entry-dir') && candidate.props.children[1].props.children === name)
+      node.props.onDoubleClick()
+      return pump()
+    },
     mountButton: () => findAll(tree).find((node) => node.type === 'button' && String(node.props.className).includes('sshwsp-btn-primary')),
     tree: () => tree,
     setDraft (value) {
@@ -643,12 +679,10 @@ console.log('[the dialogs]')
   check('...with that directory\'s rows',
     dialog.rows().join() === 'Documents,projects', dialog.rows().join())
   check('...after exactly one listing', dialog.requests.length === 1, dialog.requests.join())
-  const fileRow = dialog.find((node) => String(node.props?.className ?? '').includes('sshwsp-entry-file'))
-  check('a file in the listing is an inert row, not a control',
-    fileRow !== undefined && fileRow.type === 'div' &&
-      fileRow.props.onClick === undefined && fileRow.props.onDoubleClick === undefined &&
-      fileRow.props.children[1].props.children === 'notes.txt',
-    fileRow === undefined ? 'no file row rendered' : String(fileRow.type))
+  check('...and the listing asked the server for directories only',
+    dialog.requests.every(url => /[?&]dirs=1(&|$)/u.test(url)) &&
+      !dialog.requests.some(url => /[?&]all=1(&|$)/u.test(url)),
+    dialog.requests.join())
 
   dialog.setDraft('/home/me/pro')
   check('typing a prefix narrows the rendered rows immediately',
@@ -699,25 +733,6 @@ console.log('[the dialogs]')
   const dialog = makeDialog({
     name: 'RemoteWorkspaceDialog',
     props: { t: (key) => key, busy: false, onCancel () {}, onCreated () {} },
-    hostListing: {
-      importedAliases: ['other', 'offline'],
-      hosts: [
-        { alias: 'discovered-only', source: 'ssh-config' },
-        // `enabled` is the retired per-host workspace flag: a leftover key in
-        // the listing must not filter anything out any more.
-        { alias: 'box', source: 'store', enabled: true },
-        { alias: 'other', source: 'ssh-config' },
-        { alias: 'box2', source: 'store', enabled: false },
-        { alias: 'offline', source: 'ssh-config' },
-      ],
-    },
-    connections: [
-      { alias: 'discovered-only', state: 'connected' },
-      { alias: 'box', state: 'connected' },
-      { alias: 'other', state: 'connected' },
-      { alias: 'box2', state: 'connected' },
-      { alias: 'offline', state: 'broken' },
-    ],
   })
   await dialog.settle(4)
   check('the remote chooser resolves the host and its login directory',
@@ -726,42 +741,69 @@ console.log('[the dialogs]')
     dialog.rows().join() === 'Documents,projects', dialog.rows().join())
   check('...with creation allowed on a writable directory',
     dialog.mountButton()?.props.disabled === false, String(dialog.mountButton()?.props.disabled))
-  const picker = dialog.find((node) => node.type === RemoteHostPicker)
-  const options = picker.props.hosts.map(host => host.alias)
-  check('the host picker offers added, connected hosts (no separate enable flag)',
-    options.join() === 'box,other,box2', options.join())
-  check('opening the picker does not dial an unadded host',
-    dialog.requests.length === 1 && new URL(dialog.requests[0], 'http://localhost').searchParams.get('alias') === 'box',
-    dialog.requests.join())
 
   dialog.setDraft('/home/me/pro')
   check('it narrows rows exactly like the browser dialog', dialog.rows().join() === 'projects', dialog.rows().join())
 
   dialog.setDraft('/home/me/projects')
-  picker.props.onChange('other')
+  const select = dialog.find((node) => node.type.name === 'RemoteHostPicker')
+  check('the host menu only lists connected, enabled hosts',
+    select.props.value === 'box' && select.props.hosts.map(host => host.alias).join() === 'box,other')
+  select.props.onChange('other')
   dialog.pump()
   check('switching host drops the previous host\'s path at once',
     dialog.input()?.props.value === '', String(dialog.input()?.props.value))
   await dialog.settle(4)
   check('...and adopts the new host\'s login directory',
     dialog.input()?.props.value === '/home/me/', String(dialog.input()?.props.value))
+  check('...without sending the old path to the new host',
+    dialog.requests.length === 2 && dialog.requests[1].includes('alias=other') && !dialog.requests[1].includes('path='))
 }
 
-for (const [importedAliases, connections, hint] of [
-  [[], [{ alias: 'box', state: 'connected' }], 'remote.noAddedHosts'],
-  [['box'], [], 'remote.noEnabledHosts'],
-]) {
+for (const [hosts, key] of [[[], 'remote.noAddedHosts'], [[{ alias: 'offline', source: 'store' }], 'remote.noEnabledHosts']]) {
+  const dialog = makeDialog({ name: 'RemoteWorkspaceDialog', hosts, connections: [], props: { t: key => key, busy: false } })
+  await dialog.settle()
+  check(`${key} leaves creation disabled without a listing`,
+    dialog.texts().includes(key) && dialog.mountButton().props.disabled && dialog.requests.length === 0)
+}
+
+for (const name of ['RemoteWorkspaceDialog', 'DirectoryBrowser']) {
+  const dialog = makeDialog({ name, showFiles: true, props: { alias: 'box', t: key => key, busy: false } })
+  await dialog.settle()
+  const file = dialog.find(node => String(node.props.className).includes('sshwsp-entry-file'))
+  check(`${name} shows files as non-selectable context`, dialog.requests[0].includes('&all=1') &&
+    file?.type === 'div' && !file.props.onClick && dialog.rows().join() === 'Documents,projects')
+  dialog.clickRow('projects')
+  dialog.setDraft('/home/me/rea')
+  check(`${name} filters files and clears a now-hidden pick`,
+    dialog.rows().length === 0 && dialog.texts().includes('README.md') && dialog.mountButton().props.title === '/home/me')
+}
+
+// The picker can only offer hosts that have already been added. The import
+// dialog must ask for the wider candidate list and skip the ones already added.
+{
+  let manual = false
+  let imported
+  const host = { alias: 'newbox', source: 'ssh-config', host: 'example.test', user: 'dev', port: 22, auth: 'agent' }
   const dialog = makeDialog({
-    name: 'RemoteWorkspaceDialog',
-    props: { t: key => key, busy: false, onCancel () {}, onCreated () {} },
-    hostListing: { importedAliases, hosts: [{ alias: 'box', source: 'ssh-config' }] },
-    connections,
+    name: 'SshConfigImportDialog',
+    hosts: [{ ...host, alias: 'other' }, host],
+    props: { t: key => key, onManual: () => { manual = true }, onImported: item => { imported = item } },
   })
   await dialog.settle()
-  check(`the host picker explains ${hint} and disables host selection and creation`,
-    dialog.texts().includes(hint) &&
-    dialog.find(node => node.type === RemoteHostPicker).props.disabled === true &&
-    dialog.mountButton().props.disabled === true && dialog.requests.length === 0)
+  check('the import dialog offers config candidates once', dialog.texts().includes('newbox') && !dialog.texts().includes('other'))
+  dialog.find(node => node.props.children === 'hostImport.manual').props.onClick()
+  check('the manual setup action bypasses import', manual && dialog.posts.length === 0)
+  await dialog.find(node => node.props.className === 'sshwsp-import-option').props.onClick()
+  check('adding a candidate imports only its alias', imported === host && JSON.stringify(dialog.posts) === '[{"alias":"newbox","imported":true}]')
+
+  const editor = makeDialog({ name: 'HostEditor', props: { host, t: key => key } })
+  await editor.settle()
+  check('the alias of an imported host is read-only', editor.find(node => node.props.value === 'newbox').props.readOnly === true)
+  await editor.find(node => node.props.children === 'editor.test').props.onClick()
+  await editor.find(node => node.props.children === 'editor.save').props.onClick()
+  check('test and save agree on the imported alias', editor.posts[1].fromSshConfig === true && editor.posts[1].originalAlias === 'newbox' &&
+    JSON.stringify(editor.posts[0].form) === JSON.stringify(editor.posts[1]))
 }
 
 // ---- the negative control ----------------------------------------------------
@@ -807,6 +849,100 @@ check('a debounced listing is cancelled when the draft moves on',
   (live.match(/clearTimeout\(timer\)/gu) ?? []).length >= 2)
 check('the pause is a short human-scale delay, not a second',
   Number.isInteger(DEBOUNCE) && DEBOUNCE > 0 && DEBOUNCE <= 500, String(DEBOUNCE))
+
+// ---- picking a row is what the verb acts on ---------------------------------
+
+// A single click used to do nothing here, so acting on a subdirectory meant
+// entering it first. It now PICKS the row, and the pick is the target the dialog
+// sends: these assertions run the shipped components and read the POST body, so
+// a pick that is only paint (or a button still sending the listed directory)
+// fails here rather than in the user's workspace list.
+console.log('[picking a row]')
+
+{
+  const browser = makeDialog({
+    name: 'DirectoryBrowser',
+    props: { alias: 'box', onClose () {}, onMount () {}, ctx: {}, t: (key) => key },
+  })
+  await browser.settle()
+  check('nothing is picked before a click',
+    browser.rows().length === 2 && browser.rowNode('projects').props['aria-current'] === undefined,
+    String(browser.rows().length))
+  browser.clickRow('projects')
+  check('a single click picks the row, it does not enter it',
+    browser.input().props.value === '/home/me/' &&
+      browser.rowNode('projects').props['aria-current'] === 'true',
+    String(browser.input().props.value))
+  check('...and the pick is painted',
+    String(browser.rowNode('projects').props.className).includes('sshwsp-entry-picked') &&
+      !String(browser.rowNode('Documents').props.className).includes('sshwsp-entry-picked'))
+  check('...and the dialog says which directory it will mount',
+    browser.find((node) => String(node.props?.className).includes('sshwsp-picked')) !== undefined,
+    'the visible path and the acted-on path can disagree with no word about it')
+  browser.mountButton().props.onClick()
+  await browser.settle()
+  check('mounting sends the PICKED directory, not the listed one',
+    browser.posts.length === 1 && browser.posts[0].remotePath === '/home/me/projects',
+    JSON.stringify(browser.posts[0]))
+  check('...with the same host the dialog was opened for',
+    browser.posts[0].alias === 'box', String(browser.posts[0].alias))
+}
+
+{
+  const chooser = makeDialog({
+    name: 'RemoteWorkspaceDialog',
+    props: { t: (key) => key, busy: false, onCancel () {}, onCreated () {} },
+  })
+  await chooser.settle(4)
+  chooser.clickRow('projects')
+  chooser.mountButton().props.onClick()
+  await chooser.settle(4)
+  check('creating a workspace sends the picked directory too',
+    chooser.posts.length === 1 && chooser.posts[0].remotePath === '/home/me/projects',
+    JSON.stringify(chooser.posts[0]))
+}
+
+{
+  // The pick names a row in the listing that was on screen when it was made.
+  // Entering another directory replaces that listing, so the pick must go with
+  // it — otherwise the mount button keeps acting on a directory the user can no
+  // longer see. Picking Documents and then entering projects makes the two
+  // answers differ, which is the only way this is observable.
+  const browser = makeDialog({
+    name: 'DirectoryBrowser',
+    props: { alias: 'box', onClose () {}, onMount () {}, ctx: {}, t: (key) => key },
+  })
+  await browser.settle()
+  browser.clickRow('Documents')
+  browser.enterRow('projects')
+  await browser.settle()
+  check('entering a directory drops the pick with the listing that named it',
+    browser.rowNode('src') !== undefined &&
+      browser.rowNode('src').props['aria-current'] === undefined &&
+      browser.find((node) => String(node.props?.className).includes('sshwsp-picked'))?.props.children !== undefined,
+    'the pick outlived the listing it was made in')
+  browser.mountButton().props.onClick()
+  await browser.settle()
+  check('...so the button mounts the directory now on screen, not the stale pick',
+    browser.posts.length === 1 && browser.posts[0].remotePath === '/home/me/projects',
+    JSON.stringify(browser.posts[0]))
+}
+
+{
+  const browser = makeDialog({
+    name: 'DirectoryBrowser',
+    props: { alias: 'box', onClose () {}, onMount () {}, ctx: {}, t: (key) => key },
+  })
+  await browser.settle()
+  browser.clickRow('projects', 0)
+  check('a keyboard activation picks as well',
+    browser.rowNode('projects').props['aria-current'] === 'true')
+  browser.clickRow('projects', 0)
+  await browser.settle()
+  check('...and a second one enters the picked row',
+    browser.input().props.value === '/home/me/projects/',
+    String(browser.input().props.value))
+}
 
 console.log(`\n=== ${passed} passed, ${failures.length} failed ===`)
 if (failures.length > 0) {

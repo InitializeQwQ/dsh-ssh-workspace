@@ -2,7 +2,7 @@
 import { readFileSync } from 'node:fs'
 import { endOfBlock } from './support/toast-dom.mjs'
 
-const source = readFileSync(new URL('../lib/client.js', import.meta.url), 'utf8')
+const source = readFileSync(new URL('../lib/client/client.panel.js', import.meta.url), 'utf8')
 function componentSource (name) {
   const start = source.indexOf(`function ${name} (`)
   const bodyStart = source.indexOf(') {', start) + 2
@@ -190,8 +190,10 @@ check('...and its switch turns the intent off instead of retrying',
 // the source because the call site is inside the page component, which this
 // suite does not render.
 check('the panel feeds the card the stored intent, the restore pending list and the failure',
-  /autoConnect: \(status\.autoConnect \?\? \[\]\)\.includes\(host\.alias\)/u.test(source) &&
-  /connecting: \(status\.connecting \?\? \[\]\)\.includes\(host\.alias\)/u.test(source) &&
+  source.includes('const autoConnectSet = new Set(status.autoConnect ?? [])') &&
+  source.includes('autoConnect: host.enabled !== false && autoConnectSet.has(host.alias)') &&
+  source.includes('const connectingSet = new Set(status.connecting ?? [])') &&
+  source.includes('connecting: connectingSet.has(host.alias)') &&
   /failure: failureMap\.get\(host\.alias\)/u.test(source) &&
   /for \(const row of status\.failures \?\? \[\]\)/u.test(source))
 

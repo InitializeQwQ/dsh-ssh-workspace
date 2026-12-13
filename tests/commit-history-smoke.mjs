@@ -4,15 +4,16 @@
  * Three layers, because the feature spans three of them and each can fail
  * silently on its own:
  *
- *  1. `lib/git-history.js` — the fixed argv, the record parser, the git failure
+ *  1. `lib/engine/git-history.js` — the fixed argv, the record parser, the git failure
  *     classifier, the Session-directory resolution and the structured results.
  *     Pure Node, always runs.
- *  2. `lib/routes.js` — the HTTP door: the loopback/method fence it shares with
- *     every other route, the query validation, and the 200-vs-400 split. Driven
- *     with a fake `ctx` and a fake subprocess; no server, no SSH host. Importing
- *     routes.js needs the DSH peer packages, so this suite builds the same
- *     `tests/.peer-stubs` tree the runner does when DSH_CORE_ROOT is unset.
- *  3. `lib/client.js` — the slot registration and the strip's structure. There
+ *  2. `lib/routes/routes.js` — the HTTP door: the loopback/method fence it
+ *     shares with every other route, the query validation, and the 200-vs-400
+ *     split. Driven with a fake `ctx` and a fake subprocess; no server, no SSH
+ *     host. Importing the route family needs the DSH peer packages, so this
+ *     suite builds the same `tests/.peer-stubs` tree the runner does when
+ *     DSH_CORE_ROOT is unset.
+ *  3. `lib/client/client.js` — the slot registration and the strip's structure. There
  *     is no browser in this environment, so these are source assertions: the
  *     shadow uses the official tab's key and a lower priority, it registers no
  *     tab TYPE and no title entry (there is exactly one tab, with the official
@@ -30,6 +31,8 @@ import { readFileSync } from 'node:fs'
 import path from 'node:path'
 import { fileURLToPath, pathToFileURL } from 'node:url'
 
+import { createHost } from './support/plugin-host.mjs'
+
 import {
   GIT_HISTORY_DEFAULT_LIMIT,
   GIT_HISTORY_MAX_LIMIT,
@@ -41,8 +44,9 @@ import {
   normalizeGitHistoryLimit,
   parseGitLog,
   readGitHistory,
-} from '../lib/git-history.js'
+} from '../lib/engine/git-history.js'
 import { installPeerStubs } from './peer-stubs.mjs'
+import { clientPartSource, clientRegion, clientSource } from './support/client-source.mjs'
 
 const here = path.dirname(fileURLToPath(import.meta.url))
 const pluginRoot = path.resolve(here, '..')
@@ -346,7 +350,7 @@ process.env.DSH_PEER_ROOT = [process.env.DSH_CORE_ROOT, process.env.DSH_PEER_ROO
 
 let routesModule = null
 try {
-  routesModule = await import(pathToFileURL(path.join(pluginRoot, 'lib/routes.js')).href)
+  routesModule = await import(pathToFileURL(path.join(pluginRoot, 'lib/routes/routes.js')).href)
 } catch (error) {
   console.log(`  SKIP  the route checks need the DSH peer tree (${error instanceof Error ? error.message.split('\n')[0] : String(error)})`)
 }
@@ -385,7 +389,7 @@ if (routesModule !== null) {
       engine: {},
       router: {},
       forwards: { list: () => [] },
-      ctx: { get: (name) => services[name] },
+      ctx: createHost({ services }).ctx,
     })
   }
 
@@ -459,9 +463,9 @@ if (routesModule !== null) {
   {
     // The route must not accept a cwd (or any other path) from the caller: the
     // only accepted query names are session and limit.
-    const source = readFileSync(path.join(pluginRoot, 'lib/routes.js'), 'utf8')
+    const source = readFileSync(path.join(pluginRoot, 'lib/routes/entries.js'), 'utf8')
     const start = source.indexOf('path: ROUTES.gitHistory')
-    const end = source.indexOf('// ---- mount status', start)
+    const end = source.indexOf('// ---- the mutation mode', start)
     const block = start < 0 || end < 0 ? '' : source.slice(start, end)
     check('the route handler reads only `session` and `limit` from the query',
       block !== '' && !/queryParam\(url, '(?:path|cwd|dir)'\)/u.test(block), 'a path query parameter appeared')
@@ -477,7 +481,7 @@ if (routesModule !== null) {
 // ---------------------------------------------------------------------------
 console.log('\n[client structure]')
 {
-  const client = readFileSync(path.join(pluginRoot, 'lib/client.js'), 'utf8')
+  const client = clientSource(pluginRoot)
   check('the API map exposes the read route',
     /gitHistory: '\/api\/dsh-ssh-workspace\/git-history'/u.test(client))
   check('the shadow uses the official forge TAB_ID as its cell key',
@@ -532,6 +536,23 @@ console.log('\n[client structure]')
   check('a refresh control exists and is disabled while loading',
     client.includes("className: 'sshwsp-cr-history-refresh'") &&
       /disabled: state\.phase === 'loading'/u.test(client))
+  // The tab belongs to the Host, so this subtree has no `.sshwsp` ancestor: the
+  // split has to carry the token class itself, or every var(--sshwsp-*) inside
+  // resolves to nothing and the appendix renders as unstyled text (which is what
+  // "the commit history is not beautified" looked like).
+  check('the split carries the token class, because the Host tab is outside every root',
+    client.includes("className: 'sshwsp-cr-split sshwsp-tokens'"),
+    'without sshwsp-tokens the rows lose their hairlines, their muted date and their mono hash')
+  check('the split is its own width container', /\.sshwsp-cr-split \{[^}]*container-type: inline-size/u.test(client))
+  check('a commit row is three columns: hash, subject, when-and-who',
+    /\.sshwsp-cr-commit \{[^}]*grid-template-columns: max-content minmax\(0, 1fr\) max-content/u.test(client) &&
+      /\.sshwsp-cr-commit-meta \{[^}]*grid-column: 3;[^}]*text-align: right/u.test(client),
+    'a two-column row pushed the date under the subject at every width')
+  check('...divided by hairlines rather than only discoverable by hover',
+    /\.sshwsp-cr-commit \{[^}]*border-bottom: 1px solid var\(--sshwsp-border-subtle\)/u.test(client) &&
+      /\.sshwsp-cr-commit:last-child \{ border-bottom: 0; \}/u.test(client))
+  check('...and the narrow container drops the date under the subject instead of squeezing it',
+    /@container sshwsp-cr \(width < 520px\) \{[\s\S]*?\.sshwsp-cr-commit-meta \{ grid-column: 2; text-align: left; \}/u.test(client))
   check('every history string exists in both dictionaries',
     ['history.title', 'history.refresh', 'history.collapse', 'history.expand', 'history.loading', 'history.empty', 'history.notRepository', 'history.failed', 'history.truncated']
       .every(key => (client.match(new RegExp(`'${key.replace(/\./gu, '\\.')}':`, 'gu')) ?? []).length === 2))
@@ -548,10 +569,28 @@ console.log('\n[client structure]')
 // a minimal React stand-in so the call shape itself is executed here.
 console.log('\n[hook shape]')
 {
-  const client = readFileSync(path.join(pluginRoot, 'lib/client.js'), 'utf8')
-  const start = client.indexOf('function splitForgeFace (face)')
-  const end = client.indexOf('    /**\n     * The official change-request body', start)
-  const block = start < 0 || end < 0 ? '' : client.slice(start, end)
+  const client = clientSource(pluginRoot)
+  // The layer cut split this pair: `splitForgeFace` and `isUsableForgeSplit` went
+  // to the kernel chunk with the rest of the stateless bottom layer, while
+  // `forgeHookFor` / `absentForgeHook` stayed in the bundle. Two regions, joined
+  // in dependency order — the hook helper first, because the splitter's callers
+  // assume it exists.
+  const hookBlock = clientRegion(pluginRoot, {
+    start: '    /**\n     * Wrap one selector source as a hook',
+    end: '    function ForgeTabWithHistory (props) {',
+    // `absentForgeHook` is resolved from the kernel chunk (it is not inside this
+    // region). `forgeHookCache` is excluded: it sits inside the split region,
+    // which is emitted first, and declaring it twice would not compile.
+    exclude: ['React', 'createPortal', 'jsx', 'jsxs', 'Fragment', 'forgeHookCache'],
+  })
+  const block = hookBlock === ''
+    ? ''
+    : clientRegion(pluginRoot, {
+      start: 'function splitForgeFace (face)',
+      end: '    /**\n     * The hook handed over when no source exists',
+      text: clientPartSource(pluginRoot, 'client.kernel.js'),
+      exclude: ['React', 'localStorage', 'translate', 'ReactDOM', 'createPortal', 'jsx', 'jsxs', 'Fragment', 'forgeHookFor', 'absentForgeHook', 'forgeHookCache'],
+    }) + '\n' + hookBlock
   check('the helper block is extractable for a behaviour test', block !== '', 'splitForgeFace/forgeHookFor not found')
   if (block !== '') {
     const hookCalls = []
@@ -636,7 +675,7 @@ console.log('\n[hook shape]')
 // the official namespace, so a for-looped fallback cannot hide.
 console.log('\n[official copy seat]')
 {
-  const client = readFileSync(path.join(pluginRoot, 'lib/client.js'), 'utf8')
+  const client = clientSource(pluginRoot)
   const start = client.indexOf('function officialTranslateSeat (')
   const end = client.indexOf('const forgeHookCache', start)
   const block = start < 0 || end < 0 ? '' : client.slice(start, end)
@@ -686,7 +725,7 @@ console.log('\n[official copy seat]')
 // ---------------------------------------------------------------------------
 console.log('\n[fold control]')
 {
-  const client = readFileSync(path.join(pluginRoot, 'lib/client.js'), 'utf8')
+  const client = clientSource(pluginRoot)
   check('the heading carries a real button, not a click handler on the h3',
     client.includes("className: 'sshwsp-cr-history-toggle'") &&
       client.includes("'aria-expanded': collapsed !== true") &&
@@ -745,7 +784,7 @@ console.log('\n[fold control]')
 // code writes; everything else must open the strip.
 console.log('\n[fold persistence]')
 {
-  const client = readFileSync(path.join(pluginRoot, 'lib/client.js'), 'utf8')
+  const client = clientSource(pluginRoot)
   const start = client.indexOf('const HISTORY_FOLD_KEY')
   const end = client.indexOf('function historyChrome (', start)
   const block = start < 0 || end < 0 ? '' : client.slice(start, end)

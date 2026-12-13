@@ -37,14 +37,16 @@ import path from 'node:path'
 import { tmpdir } from 'node:os'
 import { fileURLToPath, pathToFileURL } from 'node:url'
 
+import { createHost } from './support/plugin-host.mjs'
+
 const pluginRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..')
 const {
   INSTALLED,
   installRemotePtc,
   uninstallRemotePtc,
-} = await import(pathToFileURL(path.join(pluginRoot, 'lib', 'patch-ptc.js')).href)
-const { substituteWorkspaceRoot } = await import(pathToFileURL(path.join(pluginRoot, 'lib', 'patch-sandbox.js')).href)
-const { isRemotePath } = await import(pathToFileURL(path.join(pluginRoot, 'lib', 'protocol.js')).href)
+} = await import(pathToFileURL(path.join(pluginRoot, 'lib', 'patch', 'patch-ptc.js')).href)
+const { substituteWorkspaceRoot } = await import(pathToFileURL(path.join(pluginRoot, 'lib', 'patch', 'patch-sandbox.js')).href)
+const { isRemotePath } = await import(pathToFileURL(path.join(pluginRoot, 'lib', 'core', 'protocol.js')).href)
 
 let passed = 0
 let failures = 0
@@ -55,7 +57,7 @@ function check (label, ok, detail) {
   }
 }
 
-const REMOTE_ROOT = 'ssh://qiyk/home/qiyk/test/dsh-ssh-workspace'
+const REMOTE_ROOT = 'ssh://dev/home/dev/test/dsh-ssh-workspace'
 const LOCAL_ROOT = path.join(tmpdir(), 'not-a-real-ptc-session')
 
 /**
@@ -77,9 +79,15 @@ function fakeProvider (answer) {
   return { service, calls }
 }
 
-/** One fake Cordis ctx whose only service is (or is not) `ptcRuntime`. */
+/**
+ * One host whose only service is (or is not) `ptcRuntime`.
+ *
+ * The shared double rather than an object literal: a missing service must read
+ * as `undefined` through a host that REFUSES reads after disposal, so a suite
+ * cannot accidentally keep patching a torn-down fiber.
+ */
 function fakeCtx (service) {
-  return { get: name => (name === 'ptcRuntime' ? service : undefined) }
+  return createHost(service === undefined ? {} : { services: { ptcRuntime: service } }).ctx
 }
 
 console.log('\n[resolving a remote cwd]')

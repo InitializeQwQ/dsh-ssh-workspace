@@ -5,7 +5,7 @@
 
 **把一台 SSH 主机上的目录，当作 DSH 工作区使用。**
 
-`read` / `write` / `edit` 通过 SFTP 直接读写远端文件——
+通过 SFTP 直接读写远端文件——
 不需要手动同步、不需要挂载驱动、不需要装任何第三方文件系统。
 
 [![version](https://img.shields.io/github/package-json/v/InitializeQwQ/dsh-ssh-workspace)](https://github.com/InitializeQwQ/dsh-ssh-workspace)
@@ -53,27 +53,22 @@ shell / ripgrep / git
 
 ## 目录
 
-- [dsh-ssh-workspace](#dsh-ssh-workspace)
-  - [目录](#目录)
-  - [概览](#概览)
-    - [它解决什么问题](#它解决什么问题)
-  - [快速开始](#快速开始)
-    - [从源码仓库使用](#从源码仓库使用)
-  - [主机管理](#主机管理)
-  - [配置](#配置)
-    - [本机路径直通（`localPassthrough`）](#本机路径直通localpassthrough)
-    - [局域网部署（`allowLan`）](#局域网部署allowlan)
-  - [Agent 工具](#agent-工具)
-  - [能力一览](#能力一览)
-    - [远端文件](#远端文件)
-    - [远端执行](#远端执行)
-    - [界面集成](#界面集成)
-    - [多选、重命名与删除](#多选重命名与删除)
-    - [连接模型](#连接模型)
-  - [限制](#限制)
-  - [实现要点](#实现要点)
-  - [文档索引](#文档索引)
-  - [许可证](#许可证)
+- [概览](#概览)
+- [快速开始](#快速开始)
+- [主机管理](#主机管理)
+- [配置](#配置)
+  - [局域网部署（`allowLan`）](#局域网部署allowlan)
+- [Agent 工具](#agent-工具)
+- [能力一览](#能力一览)
+  - [远端文件](#远端文件)
+  - [远端执行](#远端执行)
+  - [界面集成](#界面集成)
+  - [多选、重命名与删除](#多选重命名与删除)
+  - [连接模型](#连接模型)
+- [限制](#限制)
+- [实现要点](#实现要点)
+- [文档索引](#文档索引)
+- [许可证](#许可证)
 
 ## 概览
 
@@ -112,15 +107,13 @@ DSH 的所有文件操作都走 `ctx.fs`（`@deepseek-ai/dsh-fs`）这一个服�
 ## 快速开始
 
 1. **安装**：打开官方桌面客户端，进入「设置」中的「插件」页面（或左侧导航栏的插件入口）；
-2. **输入来源**：由于本仓库是fork过来的，因此本插件**没有发布到 npm**。在插件管理界面的安装输入框里填本仓库地址并安装：
-   `https://github.com/InitializeQwQ/dsh-ssh-workspace`
-   （由插件管理器代为安装 `ssh2` 等依赖；需要改代码或离线安装时见下一节）
+2. **安装此 fork**。在安装输入框粘贴 `https://github.com/InitializeQwQ/dsh-ssh-workspace`，点击「安装」。插件管理器会安装 `ssh2` 等依赖。
 3. **重启**：安装完成后重启客户端，即可开始使用。
 
 之后的使用流程：
 
 ```
-「远程工作区」面板确认主机（首次可添加）
+在「远程工作区」添加主机，等状态变为「已连接」
         │
         ▼
 「添加工作区 → 新建远程工作区」选主机、浏览远端目录并挂载
@@ -143,17 +136,15 @@ npm ci          # ssh2 是直接依赖，不随 clone 到位
 
 ## 主机管理
 
-主机记录存放在 `$DSH_HOME/dsh-ssh.json`；没有该文件时，会退回到读取
+主机记录存放在 `$DSH_HOME/dsh-ssh-workspace/dsh-ssh.json`（旧版在 `$DSH_HOME/dsh-ssh.json`，仍可读并在首次写盘时自动迁入子目录）；没有该文件时，会退回到读取
 `~/.ssh/config` 里具体的 `Host` 块。因此**已经配好的主机无需重复配置**。
 
-在「远程工作区」点击「添加」，即可搜索并选择 `~/.ssh/config` 中的主机。已导入的别名保存在
-`$DSH_HOME/dsh-ssh.json`，连接设置继续从 SSH 配置读取。通过选择器底部的「手动配置」
-也可以创建主机，之后通过主机行的更多操作编辑或删除。
-与存储同名的主机以存储为准。**能解析的 `~/.ssh/config` 块一律当主机列出**，
-包括 `github.com` 这类只为 `git push` 绑定密钥的条目——哪些条目值得当远程工作区由
-你自己判断；这类块真正挂载时会因没有登录 shell 失败并给出原因。
-密码 / 私钥口令**加密保存**在 `dsh-ssh.json` 的
-`secrets` 段（AES-256-GCM，密钥是 `$DSH_HOME/dsh-ssh.key`，仅本用户可读），
+在「远程工作区」点击「添加」，按别名、地址或用户名搜索并选择 `~/.ssh/config` 中的主机。插件只保存导入的别名，连接时继续读取 SSH 配置。也可以在选择器底部点击「手动配置」，填写主机和认证信息后保存。两种方式都会立即连接，并在下次启动时自动重连。
+
+关闭连接开关可断开并取消自动连接。点「⋯」可重新连接，或进入「主机详情」点击铅笔编辑。编辑导入的主机后，DSH 使用本地存储的同名配置，不改写 `~/.ssh/config`。
+
+插件以原子方式写入配置，保留未知字段。密码 / 私钥口令**加密保存**在 `dsh-ssh.json` 的
+`secrets` 段（AES-256-GCM，密钥是 `$DSH_HOME/dsh-ssh-workspace/dsh-ssh.key`，仅本用户可读；旧密钥仍被读取），
 且不会回传到浏览器，编辑时留空表示保持原值。
 删除主机不会自动卸载已挂载的工作区，但那些工作区会因主机不存在而无法访问。
 
@@ -182,59 +173,7 @@ npm ci          # ssh2 是直接依赖，不随 clone 到位
 
 > `engine` 下各项均为可选（非法值回落默认），通常无需配置。
 
-### 本机路径直通（`localPassthrough`）
-
-`ssh://` 会话默认把所有绝对路径当成**远端绝对路径**。聊天框上传的附件却存在运行 DSH 的这台
-机器上，所以它的句柄路径需要一个例外：
-
-```yaml
-# 默认值；通常不用写
-localPassthrough:
-  - $DSH_HOME/attachments
-  - $DSH_HOME/plugins
-```
-
-- 只接受**本机绝对路径前缀**；`$DSH_HOME`、`${DSH_HOME}` 和开头 `~` 会被展开，其它变量、
-  相对路径、`ssh://` 前缀会告警并忽略。
-- **`@` 显式引用的本机路径**同样直通：你在消息里用 `@F:\123.txt` / `@"C:\a b.txt"` 点名一个
-  Windows 盘符或 UNC 路径（`@` 必须在行首或空白之后），它按本机路径读取，即使没写进上面的前缀。
-  这个例外只认盘符与 UNC——POSIX 远端没有盘符，拼写因此无歧义；`@src/a.js`、`@/tmp/x` 仍是
-  远端引用。登记表进程内共享、上限 256 条（先进先出），重启后按会话历史重新登记，所以恢复的
-  会话照样能读到；整目录 `$DSH_HOME` 即使被 `@` 点名也拒绝（那里有 SSH 私钥）。
-- **显式 scheme 点名**：`local:/Volumes/SSD/a.md`（POSIX）与 `local:F:\123.txt`（Windows）
-  无条件按本机读取，路径部分是去掉前缀后的绝对路径。前缀名就是 `localPassthroughScheme`，
-  在面板「文件引用设置」一区的「显式文件引用 scheme」里改（输入框的可访问名仍是「本机路径前缀」），
-  保存即生效（不必重启）。未启用的前缀**明确拒绝**
-  （`FS_PERMISSION_DENIED`），不会悄悄变成远端路径去试；`ssh:` 是保留名，配不上。
-  **同一时间只能配一个前缀**：换名字就是整体替换，旧前缀立刻失效，两个不会并列。
-  名字至少 **3 个字符**（1 个字符会与 Windows 盘符抢同一段文本，如 `c:/x`）；
-  `file:` / `sftp:` / `dsh-app:` 与常见 URL scheme 也被保留（`file:///` 是本插件为远端路径写出的
-  URI，同一拼写不能两头都占）。前缀名本身不区分大小写，冒号后的路径部分按平台
-  （Windows 不区分、macOS/Linux 区分）。
-  这个前缀只对匹配的前缀与 `@` 点名的路径有效——它不会把裸的 `F:\123.txt` 或 `/tmp/x`
-  变成本机读。
-- **远端优先、miss 再回退（可选）**：勾上「远端不存在时回退本机同名文件」后，`@/Volumes/SSD/PARAMS.md`
-  这类 POSIX 绝对路径仍先按远端解析；只有远端**确实报不存在**时，才试一次本机同名文件，并在
-  返回内容末尾附 `[ssh-workspace]` 说明来源。回退只发生在读（`read` / `read_image` /
-  `streamText` / `lstat`），写、`glob`、`grep` 与目录列表**从不回退**；关掉这个开关即恢复
-  「POSIX 绝对路径全是远端」。
-- 命中前缀的路径在本会话里走本机后端；未命中的绝对路径仍是远端，不会因为本机恰好存在同名
-  文件而改判（没有 `stat` / 存在性探测）。
-- 匹配是词法的：`attachments/../dsh-ssh.json` 归一化后不匹配；不解析符号链接。
-- **写围栏不变**：直通只决定“哪个世界”，不把前缀加入本地可写根；`read-only` /
-  `workspace-write` 的本地限制照旧。
-- 不要把整个 `$DSH_HOME` 加进来——那里有 `dsh-ssh.json`、`dsh-ssh.key` 和会话数据；插件
-  会拒绝这个前缀。远端若存在同名前缀，按本机直通优先，文档明确接受这一取舍。
-- `false` 或 `[]` 关闭直通；设置后需重启 DSH 生效。默认值跟随 `$DSH_HOME`（未设置时是
-  `~/.dsh`）。
-- **直通有边界，边界是 `ctx.fs`**：宿主官方 `read` / `write` / `edit` / `read_image` 与
-  `node:fs` 走这条缝，直通对它们生效；**不经过 `ctx.fs` 的读取仍然读不到**。本部署里
-  dsh-ops 的 `inspect_local_file` / `read_files` / `glob` / `grep` 会带着会话 cwd 启动本机
-  worker 进程，`ssh://` cwd 下必然失败（`EXECUTOR_UNAVAILABLE`，文案带
-  `only git and ripgrep`；带 `workdir` 的 `ops_bash` 报 `invalid workdir`）。这是上游的结构性
-  错配，不是授权拒绝，重试无用——换入口：读远端用 `ssh_workspace_exec` / `ssh_workspace_shell`，
-  读本机文件用 `ssh_workspace_transfer` 上传到该主机 `/tmp` 再读。详见
-  [troubleshooting.md](./docs/troubleshooting.md#直通了为什么还是读不到)。
+> `localPassthrough` 三项的完整规则（前缀匹配、`@` 引用、显式 scheme、远端优先回退、以及「直通边界是 `ctx.fs`」）见 [docs/features.md 的「本机路径直通」](https://github.com/InitializeQwQ/dsh-ssh-workspace/blob/main/docs/features.md#本机路径直通localpassthrough)。
 
 ### 局域网部署（`allowLan`）
 
@@ -266,87 +205,65 @@ localPassthrough:
 | `ssh_workspace_shell` | 在**持久**远端 shell 里执行命令，状态跨调用保留 |
 | `ssh_workspace_transfer` | 本机 ↔ 远端传文件（SFTP，不经对话内容） |
 | `ssh_workspace_forward` | 把远端端口映射到本机，返回可打开的 URL |
-| `ssh_workspace_unforward` | 关闭端口映射并释放本地端口 |
+| `ssh_workspace_reverse_forward` | 让远端监听一个端口并转发回本机（`ssh -R`），远端浏览器或同事可访问你本机服务 |
+| `ssh_workspace_unforward` | 关闭端口映射并释放本地端口（含反向映射） |
 
 > 工具的参数、返回字段与错误语义详见 [docs/tools.md](https://github.com/InitializeQwQ/dsh-ssh-workspace/blob/main/docs/tools.md)。
 
 ## 能力一览
 
-> 完整的按域清单（含依赖、降级与边界）见 [docs/features.md](https://github.com/InitializeQwQ/dsh-ssh-workspace/blob/main/docs/features.md)。
+> 按域的完整清单（含依赖、降级与边界）见 [docs/features.md](https://github.com/InitializeQwQ/dsh-ssh-workspace/blob/main/docs/features.md)；界面细节见 [docs/ui.md](https://github.com/InitializeQwQ/dsh-ssh-workspace/blob/main/docs/ui.md)。
 
 ### 远端文件
 
-| 能力 | 说明 |
-| --- | --- |
-| 完整错误语义 | `read` / `write` / `edit` 全程走 SFTP，含 `FS_STALE_VERSION`、`FS_NOT_OBSERVED`、`FS_AMBIGUOUS_EDIT`、`FS_NOT_TEXT`、`FS_TOO_LARGE`、`FS_NOT_FOUND` 等 |
-| 原子写入 | 先落同目录暂存文件再替换；优先 `posix-rename@openssh.com`，服务器不支持时退化为「先删后改名」（此时不再原子） |
-| 换行符保真 | 编辑 CRLF 文件不会把它改成 LF |
-| 二进制与编码 | 文本读取拒绝 NUL / 非法 UTF-8；`readBytes` 原样返回字节 |
-| 写入围栏 | 远端写入只允许落在已挂载的远端工作区内，越界返回 `FS_OUTSIDE_WORKSPACE`；**「仅可查看」模式同样会挡住远端写入**（`FS_SANDBOX_DENIED`）。读取不受限制 |
-| 大文件流式读取 | 预览与 `read` 按块（256 KiB）流式读取，不再整文件进内存 |
-| 本机路径直通 | 聊天框上传的非图片附件等**本机绝对路径**在 `ssh://` 会话里仍按本机路径解析（`read` / `read_image` / `node:fs`）；默认只放行 `$DSH_HOME/attachments` 与 `$DSH_HOME/plugins`，其余绝对路径仍按远端解释，**不做存在性探测**。消息里用 `@` 点名的 Windows 盘符 / UNC 路径同样直通；`local:/abs/path` 这类显式前缀点名本机（前缀名可改），未启用的前缀明确拒绝而不是猜 |
-| 远端变更自动刷新 | 优先用远端 `inotifywait` 推送事件（即时、不受 mtime 精度限制）；未安装时回退到轮询——基础约 2 秒一次，空闲目录自适应退避（连续 15 轮无变更退至 5 秒、30 轮至 10 秒封顶），任一变更立即回到 2 秒；轮询路径下 SFTP 元数据无亚秒时间戳，同一秒内等长的连续改写可能不触发刷新，增、删、改名总能感知 |
+详见 [features.md → 二、文件读写](https://github.com/InitializeQwQ/dsh-ssh-workspace/blob/main/docs/features.md#二文件读写)
+
+- **完整错误语义**：`read` / `write` / `edit` 全程走 SFTP，含版本冲突、类型、越界等明确错误码
+- **原子写入**：同目录暂存再替换，优先 `posix-rename@openssh.com`，不支持时退化为先删后改名
+- **换行符保真**：编辑 CRLF 文件不会改成 LF
+- **二进制与编码**：文本读取拒绝 NUL / 非法 UTF-8；`readBytes` 原样返回字节
+- **写入围栏**：写入仅限已挂载远端工作区内；「仅可查看」同样挡写，读取不受限
+- **大文件流式读取**：预览与 `read` 按 256 KiB 分块，不整文件进内存
+- **本机路径直通**：聊天附件等本机绝对路径在 `ssh://` 会话仍按本机解析，其余按远端解释、不探测存在性
+- **远端变更自动刷新**：优先 inotifywait 推送，未装则约 2 秒轮询并空闲退避
 
 ### 远端执行
 
-| 能力 | 说明 |
-| --- | --- |
-| shell 命令远端化 | 会话工作区是 `ssh://` 时，`pwsh` / `bash` 工具在远端以 POSIX shell 语义执行——一次性命令、后台任务、超时与中止都按 DSH 的进程契约工作；本地 `workdir` 的命令不受影响 |
-| glob / grep 远端搜索 | 调用**远端主机上的 ripgrep（`rg`）**返回真实远端结果；远端未安装 ripgrep 时得到带安装提示的明确失败（退出码 127） |
-| 变更追踪远端化 | 「变更」（deliverables）面板用**远端 git** 做回合快照与 diff——远端 shell 改的文件也会出现在变更列表（+N/−N、点开看 diff）；远端未装 git 时自动降级关闭，其余功能不受影响。**逐文件的 before/after 文本对比对远端编辑不可用**：宿主的整文件捕获（`dsh-workspace-changes` 的 `captureFile()`）用 `node:fs` 打开 `ctx.fs.processPath()`，对远端目标那是**远端路径**，两次捕获都读成 `absent`、`sameCapture()` 判等后整条记录被丢弃。捕获不经过 `ctx.fs`，插件无法替换读取，所以改为**不让它静默**：首次远端写入时在 status 的诊断环记一条 `degraded`（`ctx.logger` 在本部署没有出口，见 [development.md](docs/development.md)）。变更**列表**不受影响 |
-| PTC / `run_code` 可用 | `ops-ptc` 这类「程序化工具调用」预设把程序交给**宿主自己的 Node worker** 执行。worker 的 cwd 原本就是会话的 `ssh://` 拼写：既启动不了（远端子进程桥只放行 git / rg），也无法 `chdir` 进去。插件把 PTC `spec.cwd` 换成本机替身目录，**程序能跑，程序调用的工具仍在远端执行**；但程序自身的 `process.cwd()` / 相对 `import()` / 直接 `node:fs` 解析的是本地 scratch，路径应显式交给工具。详见 [troubleshooting.md](docs/troubleshooting.md) |
+详见 [features.md → 三、远端执行](https://github.com/InitializeQwQ/dsh-ssh-workspace/blob/main/docs/features.md#三远端执行)
+
+- **shell 命令远端化**：`ssh://` 会话的 `pwsh` / `bash` 在远端以 POSIX 语义执行
+- **glob / grep 远端搜索**：调用远端 ripgrep，未装时带安装提示明确失败
+- **变更追踪远端化**：用远端 git 做快照与 diff，未装时自动关闭
+- **PTC / `run_code` 可用**：程序在本机 worker 运行，工具调用仍在远端
 
 ### 界面集成
 
-| 能力 | 说明 |
-| --- | --- |
-| 新建会话可用 | 宿主机自带的 `node:fs/promises`（会话控制器 `mkdir`、注册表 `realpath` / `stat`）对 `ssh://` 路径同样走 SFTP，`node:path.isAbsolute` 判为绝对路径——可直接在远端工作区新建会话 |
-| 重启后自动重新挂载 | 已登记的 `ssh://` 工作区在下次启动时从持久化 registry 恢复挂载 |
-| 启动自动连接打开过的主机 | 面板上**打开过连接开关**的主机会被记成意图（`dsh-ssh.json` 的顶层 `autoConnect`），插件下次启动时在你不用点任何东西的情况下串行连回；**新添加的主机在添加时就已经打开开关**（见下方「SSH 连接」），所以同样会被恢复，只有从没打开过开关的主机（手写进 store，或本版之前添加的）不会被拨号。开关本身显示**意图**：启动时握手还没完成，它已经是开启的、状态行是「连接中…」，连上后变「已连接」——不会再出现「一启动按钮是关的」那一屏。打开过的主机同时豁免空闲回收（30 分钟无操作也不掉线），断线后后台重连照旧接手；关掉开关（断开）、删除主机或从列表移除即取消 |
-| 侧栏分组自动补齐 | 「禁用 → 重启 → 启用」之后不必重启 DSH 才见到会话：补偿会重建宿主会话索引并重新广播工作区成员，浏览器那一半再补一次会话基线（冷会话没有可推事件，只能主动拉）；详见 [troubleshooting.md](docs/troubleshooting.md) |
-| 「工作区文件」侧边栏 | 文件树直接列出远端目录，文本预览经 SFTP 读取；`fs.fileUrl` 按契约返回远端执行世界的规范 `file:` URI |
-| `@` 远程文件引用 | 聊天输入框的 `@` 补全候选来自**远端**目录（递归索引 + 模糊排名，含 `/` 逐级下钻，目录符号链接不跟随），选中插入 `@相对路径`，模型 `read` 读取的正是所选远端文件 |
-| 拖拽 / 右键把文件加入任务 | 文件树的文件与文件夹可**直接拖到聊天输入框**（悬停显示虚线高亮，松开插入引用 chip），或**右键「添加到任务」**——与 `@` 补全选中效果完全一致 |
-| 系统文件拖入远端文件树 | 从系统文件管理器把文件拖到**远端**「文件」树即可上传；落点决定目标目录（目录行自身、文件行父目录、展开目录内的空白归该目录、树体空白归根），文件夹与本地工作区会被明确拒绝，树外仍走 DSH 原有附件行为。详见 [ui.md](docs/ui.md#从系统拖入文件上传) |
-| 「添加工作区」远程入口 | 「添加工作区」按钮替换为锚定菜单，两步完成：「新建本地工作区」/「新建远程工作区」二选一，再走各自流程。本地直接渲染**已安装的 browse 面板本身**（同一个组件、同一套 locale 与列目录调用；没有应用内浏览器的部署回落到 `pickDirectory()`）；远程是「选主机 → 逐级浏览远端目录 → 确认挂载」（目录不可写时警告并拒绝创建）；路径栏**边打边跟**，不用先回车试路径（同目录内零往返收窄、跨目录在 200 ms 停顿后列一次、拼全的目录名只收窄成一行，进入要尾斜杠 / 回车 / 双击） |
-| 「变更请求」tab 的最近提交历史 | 官方 Forge 面板的下半部分追加一条只读的最近提交条（同一个 tab，不新增页签）：插件按官方 tab 的 key 遮蔽该槽位，上半仍渲染官方组件、下半渲染自建历史区块；宿主新增只读路由 `GET /api/dsh-ssh-workspace/git-history`，只接受会话自己的工作目录，用固定 argv 的 `git log` 取数。**点标题行即整体折叠**，收起时只剩「最近提交历史」一行，折叠状态记在页面 `localStorage` 里（重开 tab / 刷新 / 重启宿主后保持）；官方面板的文案座位取自官方条目自己的命名空间（此前误绑包 id，上半会显示 i18n key）。**面板自身的 git 测量在远端工作区也可用**：`workspace-write` / `read-only` 下 `ctx.sandbox.confine()` 的 windows-acl 包装以桌面可执行文件为前置（不是 `node`），远端桥现在按与 `process.execPath` 同身份识别并剥掉它，否则整块会报 `cannot run "…DeepSeek Harness.exe" with a remote cwd`。详见 [commit-history.md](docs/commit-history.md) |
-| 远程工作区专用标记 | 本插件创建的远程工作区在侧栏行、工作区选择器与会话页工作区按钮处显示远端标记图标，而不是普通文件夹图标 |
-| SSH 连接 | 通过「添加」搜索并导入 `~/.ssh/config` 主机；连接开关显示实际状态并可连接或断开，断开时会关闭该主机的端口转发；**失败时显示红点 + 「连接失败」**（原因以红字列在行下，后台重试的进度写在旁边；**开关关着的主机一律显示「未连接」**）；**「添加」保存的新主机自动打开开关并立即连接**（条目与意图同一次写入，卡片出现时状态行是「连接中…」），编辑已有主机不会动开关；**开关同时是持久意图**：打开过的主机在 DSH 下次启动时自动连上，断开即取消；行内可浏览目录，更多操作可重新连接、忘记密钥及管理主机 |
-| 浏览目录对话框 | 主机卡片的「浏览目录」逐级浏览远端目录，并可就地「挂载此目录」；列表**目录在前、文件在后**（文件行只作上下文，不能进入），路径栏与「新建远程工作区」用同一套**边打边跟**行为（`usePathDraftPreview`），挂载目标永远是列表所示目录；列目录是一次合并的远端 `ls`（上限在远端截断，几万项的 `/tmp` 也能立刻列出）。**只浏览 / 挂载**，不提供上传、下载或内联队列（传输入口在文件树行菜单与文件面板头部） |
-| 行菜单：新建文件夹 / 重命名 / 删除 | 宿主文件树行菜单提供重命名与删除：远端行与**本地行**都可重命名（只改名、不换目录）与删除（目录连同子目录、需确认）；目标已存在时拒绝；失败保持原样；F2 / Delete 触发同一动作。**远端目录行**另有「新建文件夹」，走 `POST /mkdir`（父目录 + 单个路径段名称，越界 / 只读 / 停用 / 重名在写盘前拒绝）；成功后重新列目录并选中新行。本地目录行的这一项不提供——本地新建走空白处菜单（见下一行），两条入口不重复。行菜单收窄为 220px 单行、最多 8 项、最多三组分隔线（「加入任务」｜「传输/复制」｜「下载到本机」｜「新建文件夹 / 重命名/删除」）。菜单文案固定、不带数字：删除永远是「删除」，下载永远是「下载到本机」；选几行由 `resolveTargets` 判决，数量写在删除确认框与下载目标对话框里 |
-| 文件树空白处右键（本地工作区） | 在本地工作区「文件」树的空白处右键，弹出恰好两项的菜单：「新建文件夹」与「复制路径」。目标目录是**空白处所属的那一个**——落在某个已展开目录的子列表里就是这个目录，否则是树根；两者都必须在该树根之内。新建走同一个 `POST /mkdir` 的本地分支（单个路径段名称，越界 / 只读 / 重名在写盘前拒绝），成功后重新列目录并选中新行；「复制路径」始终可用，只读会话只禁用新建。远端工作区保留原来的空白处菜单，不混用。 |
-| 文件面板 / 上传 / 下载 | 上传入口只有文件树行右键菜单「上传文件到此目录」（仅远端行）；「工作区文件」面板头部只留一个托盘箭头图标入口（**仅当面板显示的是 `ssh://` 远程工作区时出现**；本地目录沿用宿主自己的头部；在远端列表里它不随队列清空而隐藏），空闲是裸图标、有排队或运行中的传输时变蓝并套上聚合进度环（数量放在无障碍名称里），点开是进度浮层（逐项进度、速度与进度条、取消、清除已完成；进行中在上，已结算最新在前）。右侧文件树本身仍是宿主组件——插件不改它的 JSX，只在它上面叠加多选（见下节） |
+详见 [features.md → 六、界面集成](https://github.com/InitializeQwQ/dsh-ssh-workspace/blob/main/docs/features.md#六界面集成)、[ui.md](https://github.com/InitializeQwQ/dsh-ssh-workspace/blob/main/docs/ui.md)
+
+- **新建会话可用**：宿主的 `node:fs/promises` 对 `ssh://` 同样走 SFTP，可直接在远端新建会话
+- **重启后自动重新挂载**：已登记工作区下次启动时从 registry 恢复
+- **侧栏分组自动补齐**：停用 → 重启 → 启用后无需再重启即见会话
+- **「工作区文件」侧边栏**：文件树直列远端目录，预览经 SFTP 读取
+- **在浏览器里编辑文件**：预览头部铅笔就地打开编辑器，双令牌防覆盖，多标签保留草稿，上限 2 MiB
+- **`@` 远程文件引用**：补全候选来自远端目录，选中插入 `@相对路径`
+- **拖拽 / 右键把文件加入任务**：文件树行可拖到输入框或右键加入，等同 `@` 补全
+- **系统文件拖入远端文件树**：落点决定目标目录，文件夹与本地树被拒绝
+- **「添加工作区」远程入口**：本地 / 远程两步菜单，远程选主机 → 浏览目录 → 挂载
+- **「变更请求」tab 的最近提交历史**：官方面板下半追加只读历史条，点标题折叠，状态跨重开保留
+- **远程工作区专用标记**：侧栏、选择器与会话按钮显示远端标记
+- **SSH 连接**支持手动添加、从 SSH 配置导入、自动连接和重新连接。断开连接会关闭该主机的端口转发，保留已保存的规则。
+- **浏览目录对话框**：逐级浏览并可就地挂载，只浏览 / 挂载
+- **行菜单：新建文件夹 / 重命名 / 删除**：远端与本地行均可改名删除，远端目录另有新建
+- **文件树空白处右键（本地工作区）**：新建文件夹 / 复制路径两项，目标为所属目录
+- **文件面板 / 上传 / 下载**：上传仅在远端行右键，面板头部托盘图标开进度浮层
 
 ### 多选、重命名与删除
 
-**入口**：多选就做在右侧「文件」标签那棵树里——不需要先打开任何对话框。插件不接管那棵树（它是宿主的 DOM），只给它加自有类、并用文档级监听接管点击与键盘。
-
-| 手势 | 结果 |
-| --- | --- |
-| 单击目录 | 进入该目录，并清空选择、重置锚点 |
-| 单击文件 | **既选中它，也照常打开**（导航放行；只有带修饰键的单击才吃掉导航） |
-| Ctrl/Cmd+单击 | 切换该行；**命中目录只选中、不进入** |
-| Shift+单击 | 从锚点到该行的连续区间；**第一次 Shift 会直接播种锚点**，所以连续两次 Shift+单击就能连选，不需要先普通点击（普通点击文件会打开预览）；**命中目录只选中、不进入**；锚点不变 |
-| Ctrl/Cmd+Shift+单击 | 把该区间追加进现有选择 |
-| 右键（选择之外） | 选择收拢到该行再出菜单；不打开 |
-| 右键（选择之内） | 保留整批选择；菜单文案不变，目标是整批 |
-| Ctrl/Cmd+右键 | 切换该行后出菜单 |
-| Shift+右键 | 从锚点扩区间后出菜单 |
-| 单击空白 / Esc | 清空选择（Esc 保留键盘光标） |
-| Ctrl/Cmd+A | 全选（含目录） |
-| ↑/↓、Home/End | 移动光标并选中；Shift 扩展区间；Ctrl+↑/↓ 只移光标 |
-| Enter | 打开光标所在目录 |
-| F2 / Delete | 重命名 / 删除光标或选中行 |
-
-选中行是背景高亮加光标行描边，**任何行都不渲染复选框，也没有“选择模式”开关，树的下方也不再浮出批量条**。选中一行以上后在选中行上右键，菜单仍然是同一个「下载到本机」——文案不随选择数变化，作用范围由选择决定；它复用同一个传输队列，不另开一套。目标超过一项时先确认（写明将下载多少项），再**只选一次目标目录**，随后整批入队逐个下载——目标目录依次回落到浏览器目录句柄、宿主目录选择器、单文件保存框，取消选择即取消整批。行菜单里新增的「重命名」「删除」对远端行与**本地工作区行**都可用：重命名是**行内改名**（文件名原位变输入框，Enter 提交、Esc 取消、被拒绝时保持打开并标红），只改名、不换目录，目标已存在时直接拒绝；删除目录会连同子目录一起删，并先给出数量、名称与「不可恢复」的确认；失败不乐观更新，列表保持原样并给出原因。
+多选就做在宿主「文件」标签那棵树里，不另开对话框或标签。选中行高亮加描边，无复选框、无「选择模式」开关、无批量条；菜单文案固定、作用范围由选择决定。单击 / Ctrl / Shift / 右键 / 方向键 / F2 / Delete 的完整手势与 `resolveTargets` 规则见 [ui.md → 交互细节](https://github.com/InitializeQwQ/dsh-ssh-workspace/blob/main/docs/ui.md#交互细节) 与 [features.md → 六、界面集成](https://github.com/InitializeQwQ/dsh-ssh-workspace/blob/main/docs/features.md#六界面集成)。
 
 ### 连接模型
 
-每个别名一条长连接——一个常开 SFTP 通道，shell 命令在同一条连接上另开
-exec 通道；空闲 30 分钟回收（有操作在飞的连接不回收）。
-
-首次连接记录服务器主机密钥指纹（TOFU），之后指纹变更会被**拒绝连接**并提示
-新旧指纹——防止中间人攻击；主机重装后可在面板里「忘记主机密钥」重新信任。
+每别名一条长连接（常开 SFTP 通道 + shell 的 exec 通道），空闲 30 分钟回收、有操作在飞不回收；首连记录主机密钥指纹（TOFU），变更即拒绝连接，重装后可在面板「忘记主机密钥」重新信任。详见 [features.md → 七、主机与安全](https://github.com/InitializeQwQ/dsh-ssh-workspace/blob/main/docs/features.md#七主机与安全)。
 
 ## 限制
 
@@ -364,36 +281,14 @@ exec 通道；空闲 30 分钟回收（有操作在飞的连接不回收）。
 
 ## 实现要点
 
-<details>
-<summary><b>展开查看：六条核心实现路径</b>（不注册第二个 fs 服务、桥接宿主内建模块、接管 ctx.subprocess、沙箱 root 本机化、PTC worker 本机化、工作区登记绕过 realpath）</summary>
+六条核心路径各一句话；完整机制见 [docs/architecture.md](https://github.com/InitializeQwQ/dsh-ssh-workspace/blob/main/docs/architecture.md)。
 
-<br>
-
-- **不注册第二个 `fs` 服务**：直接给部署已挂载的 `ctx.fs` 实例装上远端方法
-  （自有属性），其余方法原样转发给原后端（绑定原始 receiver），安装顺序无关。
-- **桥接宿主内建模块**：`node:fs/promises` 的 `mkdir` / `stat` / `lstat` /
-  `realpath` / `readdir` 与 `node:path.isAbsolute` 对 `ssh://` 拼写单独处理（含
-  `syncBuiltinESMExports`），让创建会话、登记工作区等发生在 agent 之前的调用也走 SFTP；
-  `node:path` 的 `resolve` / `join` / `relative` 同样理解 `ssh://`（变更追踪用
-  它们折叠 git 输出的仓库路径），`copyFile` / `open` / `rm` 服务快照与捕获，
-  `readdir` 服务 `@` 补全的远端目录扫描。
-- **接管 `ctx.subprocess`**：`cwd` 为 `ssh://` 的子进程在远端执行——glob / grep
-  的 ripgrep 与变更追踪的 git 都走这条路（其余 spawn 原样转发）；命令白名单、
-  POSIX 脚本组装、handle 契约（`done` / `collected` / `terminate` 阶梯）与本地一致。
-- **沙箱 root 本机化**：宿主的每条命令通路都先跑 `ctx.sandbox.confine()`，而它拿到的
-  `workspaceRoot` 是会话的 `ssh://` 拼写——Windows ACL 提供方把它当主机路径 realpath，
-  ENOENT 后 fail-closed，命令一条都起不来。接管 `confine`，只把远端根换成本机真实存在的
-  替身目录（`mode` / `sessionId` 原样带过），不动 `sandboxPolicy.resolve`——那正是
-  `workspace-write` 会话级收窄的依据。
-- **PTC worker 本机化**：程序化工具调用（`run_code` / `ops-ptc`）不直接调工具，而是让宿主的
-  Node worker 执行模型写的程序。worker 的 cwd 原本是会话的
-  `ssh://` 拼写：`spawn` 被远端桥拒（只放行 git / rg），放行后也 `chdir` 不进去。接管
-  `ctx.ptcRuntime.resolve`，只把返回 spec 里远端的 cwd 换成上面那个替身根（`spawn` 与每次
-  求值前的 `chdir` 一起修好）；程序**调用的**工具仍走远端目录。
-- **工作区登记绕过 `realpath`**：走 `createCanonical()`，保留完整的持久化与
-  顺序写入，绕过宿主机 `realpath` 断言。
-
-</details>
+- **不注册第二个 `fs` 服务**：远端方法装到已挂载的 `ctx.fs` 上，其余原样转发
+- **桥接宿主内建模块**：`node:fs/promises` / `node:path` 对 `ssh://` 单独处理，让 agent 之前的调用也走 SFTP
+- **接管 `ctx.subprocess`**：`cwd` 为 `ssh://` 的子进程在远端执行（ripgrep / git），handle 契约与本地一致
+- **沙箱 root 本机化**：只把 `confine` 收到的远端根换成本机替身目录，不动会话级收窄
+- **PTC worker 本机化**：只改 `ptcRuntime.resolve` 返回的 cwd，程序调用的工具仍在远端
+- **工作区登记绕过 `realpath`**：走 `createCanonical()`，保留持久化与顺序写入
 
 ## 文档索引
 
@@ -405,12 +300,10 @@ exec 通道；空闲 30 分钟回收（有操作在飞的连接不回收）。
 | [hosts.md](https://github.com/InitializeQwQ/dsh-ssh-workspace/blob/main/docs/hosts.md) | 主机配置与认证：存储格式、`~/.ssh/config` 回退、面板管理 |
 | [tools.md](https://github.com/InitializeQwQ/dsh-ssh-workspace/blob/main/docs/tools.md) | Agent 工具参考：11 个 `ssh_workspace_*` 工具（含 `reverse_forward`） |
 | [ui.md](https://github.com/InitializeQwQ/dsh-ssh-workspace/blob/main/docs/ui.md) | 界面指南：面板、添加工作区双入口、远程工作区标记、端口转发与持久会话区、文件引用设置 |
-| [forward-persistence.md](https://github.com/InitializeQwQ/dsh-ssh-workspace/blob/main/docs/forward-persistence.md) | 端口转发持久化：意图与事实的分离、两条断开路径的一致性、自动开启 |
 | [development.md](https://github.com/InitializeQwQ/dsh-ssh-workspace/blob/main/docs/development.md) | 开发、调试与发布：源码结构、依赖解析、打包流程 |
 | [upstream-workarounds.md](https://github.com/InitializeQwQ/dsh-ssh-workspace/blob/main/docs/upstream-workarounds.md) | 上游临时补丁登记：宿主缺陷、一行修法、自动退役信号与删除步骤 |
 | [upstream-workaround-pattern.md](https://github.com/InitializeQwQ/dsh-ssh-workspace/blob/main/docs/upstream-workaround-pattern.md) | **上游补丁的退役模式**：可复用的方法——适用判定、七件套、三态探测、可达的信号通道、反模式与成本边界 |
 | [troubleshooting.md](https://github.com/InitializeQwQ/dsh-ssh-workspace/blob/main/docs/troubleshooting.md) | 排查与常见问题：错误语义、连接问题、已知限制 |
-| [optimization-and-future03.md](https://github.com/InitializeQwQ/dsh-ssh-workspace/blob/main/docs/optimization-and-future03.md) | **优化项与 Future（第三辑 · 唯一账本）**：仍未做、判定不做、上游阻塞、验证缺口与已完成 ID 索引；前两辑已合并到这里 |
 | [CONTRIBUTING.md](https://github.com/InitializeQwQ/dsh-ssh-workspace/blob/main/CONTRIBUTING.md) | 参与开发：环境、三种测试、代码约定、改完之后 |
 | [SECURITY.md](https://github.com/InitializeQwQ/dsh-ssh-workspace/blob/main/SECURITY.md) | 安全策略：凭据如何存储、主机密钥校验、已知边界、漏洞报告 |
 | [CHANGELOG.md](https://github.com/InitializeQwQ/dsh-ssh-workspace/blob/main/CHANGELOG.md) | 更新日志：各版本的新增、修复与变更 |
@@ -426,3 +319,8 @@ exec 通道；空闲 30 分钟回收（有操作在飞的连接不回收）。
 <sub>用 SSH 的距离，换来本地的手感。</sub>
 
 </div>
+
+
+
+
+

@@ -22,7 +22,7 @@ import path from 'node:path'
 import { fileURLToPath, pathToFileURL } from 'node:url'
 
 const pluginRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..')
-const { HostStore } = await import(pathToFileURL(path.join(pluginRoot, 'lib/hosts.js')).href)
+const { HostStore } = await import(pathToFileURL(path.join(pluginRoot, 'lib/hosts/hosts.js')).href)
 
 let passed = 0
 let failures = 0
@@ -335,7 +335,7 @@ console.log('\n[8] a negated pattern exempts a host from a wildcard block')
 
 console.log('\n[9] the tool renderer keeps the three cases apart')
 {
-  const { renderHostsForTest } = await import(pathToFileURL(path.join(pluginRoot, 'lib/tools.js')).href)
+  const { renderHostsForTest } = await import(pathToFileURL(path.join(pluginRoot, 'lib/surface/tools.js')).href)
     .catch(() => ({ renderHostsForTest: undefined }))
   if (renderHostsForTest === undefined) {
     // The renderer is not exported; assert the same three shapes through the
@@ -344,6 +344,31 @@ console.log('\n[9] the tool renderer keeps the three cases apart')
   } else {
     check('placeholder', true)
   }
+
+  // The tool surface is what the MODEL reads. `execute` has always returned
+  // `skipped`/`storeError`; the renderer threw them away, so an unreadable
+  // store looked exactly like "no hosts configured" — an actionable-but-wrong
+  // suggestion. Drive the real tool object rather than the private renderer.
+  const { workspaceTools } = await import(pathToFileURL(path.join(pluginRoot, 'lib/surface/tools.js')).href)
+  const tools = workspaceTools({ get: () => undefined }, {
+    store: {
+      listing: () => ({ rows: [], storeError: 'EACCES: permission denied', skipped: [] }),
+      rows: () => [],
+    },
+  })
+  const hostsTool = tools.find(tool => tool.name === 'ssh_workspace_hosts')
+  check('the hosts tool exists', hostsTool !== undefined)
+  const brokenValue = await hostsTool.execute({})
+  const brokenText = hostsTool.output.render({}, brokenValue)[0]?.text ?? ''
+  check('an unreadable store is visible in the rendered text',
+    brokenText.includes('the host store could not be read'), brokenText)
+  check('...and the store failure is spelled out beside it',
+    brokenText.includes('\nnote: the host store could not be read'), brokenText)
+
+  const emptyText = hostsTool.output.render({}, { hosts: [] })[0]?.text ?? ''
+  check('a genuinely empty host list keeps the add-a-host advice',
+    emptyText.startsWith('no SSH hosts available'), emptyText)
+  check('...and has no note noise', !emptyText.includes('note:'), emptyText)
 }
 
 console.log('\n[10] a config edit is detectable without re-parsing')
@@ -379,35 +404,42 @@ console.log('\n[10] a config edit is detectable without re-parsing')
   check('and it is stable', missing.configStamp() === missing.configStamp(), missing.configStamp())
 }
 
-console.log('\n[11] the retired `enabled` flag is tolerated and ignored')
+console.log('\n[11] a store record that shadows a config alias says so')
 {
-  // The old per-host "allow new workspaces" flag is gone: the connection
-  // switch is the only enable control. An entry carrying `enabled: false` from
-  // an older store must still be listed and usable — silently hiding it forever
-  // (with no UI left to flip it back) would be the worst of both.
+  // The panel decides whether to offer 编辑/删除 from `source`. A store record
+  // whose alias ALSO has a Host block in ~/.ssh/config used to look like a
+  // plain store row, so both buttons were offered — but deleting it only
+  // uncovered the block (the host came back) and editing it shadowed the file
+  // for every other ssh client. The row now reports the overlap.
   const { store, dir } = storeWith({
-    configText: 'Host gamma\n  HostName g.example\n',
+    configText: 'Host shared\n  HostName shared.example\n  Port 22\n',
     entries: [
-      { alias: 'alpha', host: 'a.example', user: 'dev', auth: { kind: 'agent' } },
-      { alias: 'beta', host: 'b.example', user: 'dev', auth: { kind: 'agent' }, enabled: false },
+      { alias: 'shared', host: '10.0.0.9', port: 22, user: 'dev', auth: { kind: 'agent' } },
+      { alias: 'solo', host: '10.0.0.10', port: 22, user: 'dev', auth: { kind: 'agent' } },
     ],
   })
   track(dir)
-  const rows = store.listing().rows
-  check('a legacy enabled:false entry is still listed',
-    rows.some(row => row.alias === 'beta'), JSON.stringify(rows.map(row => row.alias)))
-  check('the listing no longer carries a per-host enabled flag',
-    rows.every(row => row.enabled === undefined), JSON.stringify(rows.map(row => [row.alias, row.enabled])))
-  check('an ssh-config host carries no flag either',
-    rows.find(row => row.alias === 'gamma')?.enabled === undefined,
-    JSON.stringify(rows.find(row => row.alias === 'gamma')))
-  // Asserted against the REAL store class: the double above never had the
-  // method, so checking it here would prove nothing.
-  const { HostConfigStore } = await import(pathToFileURL(path.join(pluginRoot, 'lib/store.js')).href)
-  const realDir = mkdtempSync(path.join(tmpdir(), 'dsh-hosts-no-toggle-'))
-  track(realDir)
-  const realStore = new HostConfigStore(path.join(realDir, 'dsh-ssh.json'))
-  check('the store no longer exposes the retired writer', typeof realStore.setEnabled === 'undefined')
+  const listing = store.listing()
+  const shared = listing.rows.find(row => row.alias === 'shared')
+  const solo = listing.rows.find(row => row.alias === 'solo')
+  check('the shadowing record is still one store row', shared?.source === 'store', JSON.stringify(shared))
+  check('...and it is marked as also living in the config', shared?.configAlias === true, JSON.stringify(shared))
+  check('a store-only record carries no such mark', solo !== undefined && solo.configAlias === undefined,
+    JSON.stringify(solo))
+  check('the shadowed alias appears once, not twice',
+    listing.rows.filter(row => row.alias === 'shared').length === 1, JSON.stringify(listing.rows))
+}
+
+console.log('\n[12] panel membership is explicit and identity paths stay panel-only')
+{
+  const { store, dir } = storeWith({ configText: 'Host lab\n  HostName lab.example\n  IdentityFile ~/.ssh/lab\nHost other\n  HostName other.example\n' })
+  track(dir)
+  check('the initial panel is empty', store.listing({ includeConfig: false }).rows.length === 0)
+  store.entryStore.sshConfigImports = () => ['lab']
+  const panel = store.listing({ includeConfig: false, includeKeyPath: true })
+  check('only imported config aliases appear in the panel', panel.rows.map(row => row.alias).join() === 'lab')
+  check('the panel shows the configured identity', panel.rows[0]?.identityFile === '~/.ssh/lab')
+  check('the tool keeps discovery without identity paths', store.rows().length === 2 && store.rows().every(row => !('identityFile' in row) && !('keyPath' in row)))
 }
 
 for (const cleanup of cleanups) cleanup()

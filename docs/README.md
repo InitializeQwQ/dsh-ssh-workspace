@@ -2,7 +2,7 @@
 
 [根 README](../README.md) 面向「快速了解、安装、能力概览」；本目录存放展开的
 专题文档。内容已从 README 迁移并对照源码展开，**数字与清单均按当前源码核对**
-（路由 35 条、Agent 工具 11 个、冒烟套件 94 个）。如发现与实现不符之处，
+（路由 43 条、Agent 工具 11 个、冒烟套件 91 个）。如发现与实现不符之处，
 以源码为准并欢迎修订。
 
 ## 目录
@@ -15,25 +15,22 @@
 | [hosts.md](./hosts.md) | 主机配置与认证：存储格式、`~/.ssh/config` 回退、面板管理 | 完成 |
 | [tools.md](./tools.md) | Agent 工具参考：11 个 `ssh_workspace_*` 工具（含 `ssh_workspace_reverse_forward`） | 完成 |
 | [ui.md](./ui.md) | 界面指南：面板、添加工作区双入口、远程工作区标记、端口转发与持久会话区、文件引用设置 | 完成 |
-| [forward-persistence.md](./forward-persistence.md) | 端口转发的持久化：已存映射、开关语义、端口预检、启动自动开启 | 完成 |
 | [development.md](./development.md) | 开发、调试与发布：源码结构、依赖解析、测试套件、打包流程 | 完成 |
 | [upstream-workarounds.md](./upstream-workarounds.md) | 上游临时补丁登记：宿主缺陷、一行修法、自动退役信号与删除步骤 | 完成 |
 | [upstream-workaround-pattern.md](./upstream-workaround-pattern.md) | **上游补丁的退役模式**：可复用的方法——适用判定、七件套、三态探测、可达的信号通道、四条反模式与成本边界 | 完成 |
 | [troubleshooting.md](./troubleshooting.md) | 排查与常见问题：错误语义、停用围栏、连接问题、已知限制 | 完成 |
-| [optimization-and-future03.md](./optimization-and-future03.md) | **优化项与 Future（第三辑 · 唯一账本）**：仍未做、判定不做、上游阻塞、验证缺口与已完成 ID 索引；前两辑已合并到这里 | 完成 |
-| [commit-history.md](./commit-history.md) | 「变更请求」tab 下半的最近提交历史：槽位遮蔽原理、官方面板原样复用、文案座位取自官方命名空间、折叠与持久化、`git-history` 路由的只读约定与安全边界 | 完成 |
-| [remote-git-diagnosis.md](./remote-git-diagnosis.md) | **诊断记录**：Forge 面板误报「当前目录不是 Git 仓库」——`env: {GIT_DIR: undefined}` 被远端桥序列化成字符串 `'undefined'` 的取证、修法与退役判据 | 完成 |
-| [browser-terminal-diagnosis.md](./browser-terminal-diagnosis.md) | **诊断记录**：浏览器终端卡死——`resize()` 等 ssh2 不存在的回调、宿主 `enqueue()` 单链被一条不落地的 promise 钉死的行为链、三个报障归因与修复 | 完成 |
-| [verify/pr6-review.md](./verify/pr6-review.md) | **PR #6 评审记录**：远端 subprocess 路由、终端信号生命周期、两步「添加工作区」、最近提交条——四类修复逐条判定、两个 UI 槽位重写、`git-history` 安全面、P0–P3 问题表与本轮 7 个修复的提交 | 完成 |
+| [manual-test-checklist.md](./manual-test-checklist.md) | **手动验收清单**：只列自动化测不到、必须真人在 GUI 里做的部分——15 组（主机 / 工作区生命周期 / 文件读写围栏 / 编辑器 / 文件树 / 传输 / 执行与终端 / 转发 / 路径直通 / 远端技能 / 诊断 / 表现层 / issue #11），每条注明为何必须手测 | 完成 |
+| [FF/README.md](./FF/README.md) | **工作流索引**：01–13、15、20、22 已完成（22 的完成范围为阶段 0–2，M3 按触发条件另立）；14、16–19、21 为待实施任务书；保留 client chunk 宿主事实与「判定不做」摘要 | 完成 |
+| [FX/README.md](./FX/README.md) | **问题任务书索引**：P1–P31 的问题总表（证据 + 处置 + 落点）；FX/01–03 已完成并删除任务书，FX/04–07 已于 2026-12-05 本地实施、2026-12-06 跑完全量冒烟（91 套件 81 通过 / 0 失败），实现记录见 [implemented-notes.md](./FX/implemented-notes.md) | 完成 |
 
-状态取值：初稿 = 主要内容已成；完成 = 已校对。
+状态取值：初稿 = 主要内容已成；完成 = 已校对；待实施 = 任务书已成、尚未动工（FF 14、16–19、21）。
 
 ## 阅读顺序
 
 - **想确认某功能有没有** → [features.md](./features.md)
 - **想用起来** → 根 README 的快速开始 → [ui.md](./ui.md) → [tools.md](./tools.md)
 - **想改代码** → [architecture.md](./architecture.md) → [development.md](./development.md)
-- **想规划下一步** → [optimization-and-future03.md](./optimization-and-future03.md)
+- **想规划下一步** → [FF/README.md](./FF/README.md)（09 只剩需真机的 R-11，其余判定与索引保留）
 - **出问题了** → [troubleshooting.md](./troubleshooting.md)
 
 ## 写作约定

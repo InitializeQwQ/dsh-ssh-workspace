@@ -1,0 +1,15 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 36 36" width="36" height="36" fill="none">
+  <!-- The plugin's mark on its own: no tile, the host's icon slot is the tile.
+       Same two opposed chevrons the panel and the sidebar draw (see
+       REMOTE_MARK_VIEWBOX in lib/client/client.icons.js), scaled to 22.5 units
+       tall and centred.
+       The ink is the plugin's blue rather than currentColor: this file is read
+       as an image, and an image inherits no color — currentColor would resolve
+       to black and vanish on the dark theme. A single mid-tone is legible on
+       both backgrounds (~4.6:1 on white, ~3.6:1 on the dark shell). -->
+  <g transform="translate(-6.375 -2.625) scale(1.5)"
+     stroke="#4a6cf7" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+    <path d="M20 8 L16.5 11.5 L20 15"/>
+    <path d="M12.5 11.5 L16.5 15.5 L12.5 19.5"/>
+  </g>
+</svg>

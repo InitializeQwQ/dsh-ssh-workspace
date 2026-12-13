@@ -2,8 +2,9 @@
  * The verdict behind the status dot.
  *
  * The report is a FACT SHEET — nine sections of what happened and not one line
- * saying whether that is good or bad (`support-bundle.js` assembles and never
- * judges). `diagnosis.js` is the judgement half, and its whole claim is that it
+ * saying whether that is good or bad (`buildSupportBundle` assembles and never
+ * judges). `diagnose` is the judgement half — both now live in `lib/report/report.js`,
+ * and the judgement's whole claim is that it
  * can be WRONG in only two directions, both of which must be caught here:
  *
  *  - too LOUD: a normal startup reported as a problem (a `broken` patch is
@@ -26,10 +27,10 @@ import { fileURLToPath, pathToFileURL } from 'node:url'
 
 const pluginRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..')
 const { diagnose, renderDiagnosis, STATE, DIAGNOSIS_VERSION } = await import(
-  pathToFileURL(path.join(pluginRoot, 'lib/diagnosis.js')).href
+  pathToFileURL(path.join(pluginRoot, 'lib/report/report.js')).href
 )
 const { buildSupportBundle, maskAlias } = await import(
-  pathToFileURL(path.join(pluginRoot, 'lib/support-bundle.js')).href
+  pathToFileURL(path.join(pluginRoot, 'lib/report/report.js')).href
 )
 
 let passed = 0
@@ -89,14 +90,14 @@ console.log('\n[a real problem is red, and says which one]')
 }
 
 {
-  const report = diagnose({ pluginVersion: '1', unpinnedHostKeys: [{ alias: 'qiyk-server', keyType: 'ssh-ed25519', fingerprint: 'SHA256:abc' }] })
+  const report = diagnose({ pluginVersion: '1', unpinnedHostKeys: [{ alias: 'dev-server', keyType: 'ssh-ed25519', fingerprint: 'SHA256:abc' }] })
   check('an unpinned host key is a finding', report.state === STATE.warn, JSON.stringify(report))
   check('...carrying the fingerprint a reader needs', report.findings[0].detail.includes('SHA256:abc'), report.findings[0].detail)
   // The alias travels as its own FIELD, never inside the sentence: the report
   // masks the field, so a sentence that already embedded it could not be
   // masked without a second rule.
-  check('...and keeping the alias out of the sentence', !report.findings[0].detail.includes('qiyk-server'), report.findings[0].detail)
-  check('...while the alias is available as a field', report.findings[0].alias === 'qiyk-server', report.findings[0].alias)
+  check('...and keeping the alias out of the sentence', !report.findings[0].detail.includes('dev-server'), report.findings[0].detail)
+  check('...while the alias is available as a field', report.findings[0].alias === 'dev-server', report.findings[0].alias)
 }
 
 {
@@ -198,6 +199,41 @@ console.log('\n[a real problem is red, and says which one]')
   check('a command cut off mid-flight is a finding', report.findings.some(f => /may or may not have run/u.test(f.detail)), JSON.stringify(report.findings.map(f => f.detail)))
 }
 
+{
+  // The audit ring outlives the process that wrote it, so a timeout from
+  // yesterday is history, not a current problem: the dot used to stay red until
+  // three hundred newer rows pushed it out.
+  const now = Date.now()
+  const row = (seq, ageMs) => ({ seq, at: now - ageMs, alias: 'box', command: 'sleep 1', exitCode: null, timedOut: true, durationMs: 1500 })
+  const mixed = diagnose({ pluginVersion: '1', commands: [row(8, 5 * 60 * 1000), row(9, 26 * 60 * 60 * 1000)] })
+  const timeouts = mixed.findings.filter(f => f.id === 'command')
+  check('a timeout inside the window is a finding', timeouts.length === 1, JSON.stringify(mixed.findings))
+  check('...naming the row and how long it ran', timeouts[0] !== undefined && timeouts[0].detail.includes('#8') && timeouts[0].detail.includes('1500 ms'), JSON.stringify(timeouts))
+  const stale = diagnose({ pluginVersion: '1', commands: [row(9, 26 * 60 * 60 * 1000)] })
+  check('a timeout from yesterday no longer turns the dot', stale.state === STATE.ok && stale.findings.length === 0, JSON.stringify(stale))
+  const undated = diagnose({ pluginVersion: '1', commands: [{ alias: 'box', command: 'sleep 1', timedOut: true }] })
+  check('a row without a timestamp is judged as current', undated.findings.length === 1, JSON.stringify(undated.findings))
+
+  // Repeated incidents are one problem with a count: two identical sentences
+  // made the dot say "2 need attention" for a single thing to look at, and the
+  // detail now carries the row numbers so the audit list can be searched.
+  const twice = diagnose({ pluginVersion: '1', commands: [row(8, 60 * 1000), row(9, 120 * 1000)] })
+  const timeoutFindings = twice.findings.filter(f => f.id === 'command')
+  check('two timeouts in the window aggregate into one finding', timeoutFindings.length === 1, JSON.stringify(twice.findings))
+  check('...counting the incidents and naming both rows', timeoutFindings[0] !== undefined && /2 times/u.test(timeoutFindings[0].detail) && timeoutFindings[0].detail.includes('#8, #9'), JSON.stringify(timeoutFindings))
+  check('...and the verdict counts the problem, not the rows', twice.warn === 1, String(twice.warn))
+  const cutOff = diagnose({
+    pluginVersion: '1',
+    commands: [
+      { seq: 3, at: now - 60 * 1000, alias: 'box', command: 'ls', outcomeUnknown: true },
+      { seq: 4, at: now - 30 * 1000, alias: 'box', command: 'ls', outcomeUnknown: true },
+      { seq: 5, at: now - 30 * 1000, alias: 'other', command: 'ls', outcomeUnknown: true },
+    ],
+  })
+  check('cut-off commands aggregate per host, not across hosts', cutOff.findings.filter(f => f.id === 'command').length === 2, JSON.stringify(cutOff.findings))
+  check('...with the row numbers on each', cutOff.findings.every(f => f.detail.includes('(')), JSON.stringify(cutOff.findings))
+}
+
 // ---------------------------------------------------------------------------
 console.log('\n[unknown is neither green nor red]')
 
@@ -242,7 +278,7 @@ console.log('\n[the report carries the verdict, and it agrees with the sections]
 {
   const input = {
     pluginVersion: '0.2.7',
-    unpinnedHostKeys: [{ alias: 'qiyk-server', keyType: 'ssh-ed25519', fingerprint: 'SHA256:abc' }],
+    unpinnedHostKeys: [{ alias: 'dev-server', keyType: 'ssh-ed25519', fingerprint: 'SHA256:abc' }],
     upstreamWorkarounds: [{ id: 'UPSTREAM-9', probe: 'fixed', detail: 'the Host no longer needs it' }],
   }
   const bundle = buildSupportBundle(input)
@@ -253,8 +289,8 @@ console.log('\n[the report carries the verdict, and it agrees with the sections]
   check('...naming both findings', bundle.includes('UPSTREAM-9') && bundle.includes('NOT PINNED'), bundle)
   // The alias must be MASKED in the verdict line, exactly as in every other
   // section: one masking rule for one string, or the report stops correlating.
-  check('the alias in a finding is masked', !bundle.includes('qiyk-server'), bundle.split('\n').filter(line => line.includes('PINNED')).join(' | '))
-  check('...with the masked form present', bundle.includes(maskAlias('qiyk-server')), maskAlias('qiyk-server'))
+  check('the alias in a finding is masked', !bundle.includes('dev-server'), bundle.split('\n').filter(line => line.includes('PINNED')).join(' | '))
+  check('...with the masked form present', bundle.includes(maskAlias('dev-server')), maskAlias('dev-server'))
 }
 
 {
@@ -304,7 +340,7 @@ console.log('\n[the report gained the facts it used to omit]')
     pluginVersion: '0.2.7',
     hostsSkipped: [{ alias: 'bastion', reason: 'configured with a jump host' }],
     storeError: 'permission denied',
-    unpinnedHostKeys: [{ alias: 'qiyk-server', keyType: 'ssh-ed25519', fingerprint: 'SHA256:abc' }],
+    unpinnedHostKeys: [{ alias: 'dev-server', keyType: 'ssh-ed25519', fingerprint: 'SHA256:abc' }],
     connections: [{ alias: 'box', state: 'connected', inFlight: 0, generation: 3 }],
     forwardRows: [{ alias: 'box', localHost: '127.0.0.1', localPort: 5173, remotePort: 5173, error: 'port in use' }],
   })

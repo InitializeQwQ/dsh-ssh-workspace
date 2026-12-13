@@ -6,7 +6,7 @@
  * With the plugin disabled across a DSH restart, the Host indexes the session
  * table without the `ssh://` roots mounted, so every remote session fails its
  * `realpath` and drops out of its workspace's membership. Re-enabling the plugin
- * repairs that: `lib/ownership.js` rebuilds the Host index and re-announces each
+ * repairs that: `lib/surface/ownership.js` rebuilds the Host index and re-announces each
  * workspace, and the sidebar groups come back.
  *
  * They come back EMPTY. The groups are a follow stream, so an announcement
@@ -42,12 +42,15 @@
  * Run: node tests/session-catchup-smoke.mjs
  */
 
-import { readFileSync } from 'node:fs'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
 
+import { createHost } from './support/plugin-host.mjs'
+import { clientPartSource, clientRegion, clientSource } from './support/client-source.mjs'
+
 const here = path.dirname(fileURLToPath(import.meta.url))
-const source = readFileSync(path.join(here, '..', 'lib', 'client.js'), 'utf8')
+const pluginRoot = path.resolve(here, '..')
+const source = clientSource(pluginRoot)
 
 let passed = 0
 const failures = []
@@ -76,14 +79,22 @@ console.log('\n=== session catch-up smoke ===\n')
  * @returns {object} the exported helpers and the catch-up factory.
  */
 function liftCatchUp (deps) {
-  const start = source.indexOf('    // Session list catch-up (one re-pull after a repair)')
-  const end = source.indexOf('    // Plugin apply')
-  if (start === -1 || end === -1 || end <= start) throw new Error('the catch-up section is not where the map says it is')
-  const block = source
-    .slice(start, end)
+  // The timing constants moved to the kernel chunk, so the section is resolved
+  // with its closure. The factory below supplies the clock and the fetch, so
+  // those stay excluded.
+  const block = clientRegion(pluginRoot, {
+    // The whole section moved to the kernel chunk when the layer cut landed; the
+    // bundle keeps the banner and nothing else. Anchor on the paragraph that
+    // explains the pull, and stop at the constants that follow it.
+    start: '    // The compensation in `lib/surface/ownership.js` repairs',
+    end: "    const PANEL_ID = 'ssh-workspace'",
+    text: clientPartSource(pluginRoot, 'client.kernel.js'),
+    exclude: ['fetchJson', 'API', 'setTimeout', 'clearTimeout', 'Date', 'document', 'window', 'React', 'createPortal', 'jsx', 'jsxs', 'Fragment'],
+  })
     .split('\n')
     .map(line => (line.startsWith('    ') ? line.slice(4) : line))
     .join('\n')
+  if (block === '') throw new Error('the catch-up section is not where the map says it is')
   const factory = new Function(
     'fetchJson', 'API', 'setTimeout', 'clearTimeout', 'Date',
     `${block}
@@ -214,9 +225,9 @@ console.log('\n[what the pull still cannot answer]')
   const { missingGroupedSessions } = liftCatchUp({ clock, API: { status: '/s' }, fetchJson: async () => ({}) })
 
   /** A context whose two stores answer with the given snapshots. */
-  const ctxWith = (sessions, workspaces) => ({
-    get: (name) => (name === 'sessions' ? sessions : workspaces),
-  })
+  const ctxWith = (sessions, workspaces) => createHost({
+    services: { sessions, workspaces },
+  }).ctx
   const remote = (sessionIds) => ({ items: [{ workspaceId: 'w1', path: 'ssh://host/srv/proj', sessionIds }] })
 
   check('a claimed id with no summary is a miss',
@@ -281,23 +292,24 @@ function makeWatch ({ statuses, missing = () => 0, sessions = {} } = {}) {
       return next
     },
   })
-  const ctx = {
-    get: (name) => (name === 'sessions'
-      ? {
-          list: { getSnapshot: () => ({ phase: 'ready', byId: {} }) },
-          refresh: () => {
-            pulls.push({ at: clock.now() })
-            return Promise.resolve()
-          },
-        }
-      : {
-          list: {
-            getSnapshot: () => ({
-              items: [{ workspaceId: 'w1', path: 'ssh://h/srv/proj', sessionIds: Array.from({ length: missing() }, (_, index) => `s${index}`) }],
-            }),
-          },
-        }),
-  }
+  const ctx = createHost({
+    services: {
+      sessions: {
+        list: { getSnapshot: () => ({ phase: 'ready', byId: {} }) },
+        refresh: () => {
+          pulls.push({ at: clock.now() })
+          return Promise.resolve()
+        },
+      },
+      workspaces: {
+        list: {
+          getSnapshot: () => ({
+            items: [{ workspaceId: 'w1', path: 'ssh://h/srv/proj', sessionIds: Array.from({ length: missing() }, (_, index) => `s${index}`) }],
+          }),
+        },
+      },
+    },
+  }).ctx
   const watch = helpers.createSessionCatchUp(ctx)
   return { ...helpers, watch, clock, requests, pulls }
 }

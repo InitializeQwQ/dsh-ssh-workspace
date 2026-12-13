@@ -5,9 +5,11 @@
  * anything — it cannot, and the plugin says so — so the properties that matter
  * are the ones that make a RECORD trustworthy:
  *
- *  1. **Redaction happens on WRITE.** A raw copy that is masked only at export
- *     leaks through any other reader, and there is no "raw" switch to leave
- *     switched on.
+ *  1. **The ring keeps what was typed; the exports mask.** The record is the
+ *     user's own log of what they ran on their own machine, so `<redacted>` in
+ *     the table would make it unable to answer its only question. The two edges
+ *     that leave the machine — `exportText()` and the support bundle — mask on
+ *     the way out, and the tests pin both halves so neither drifts.
  *  2. **Redaction keeps the command readable.** Over-redacting makes the log
  *     useless ("what did I run?"), so the tests pin both directions: the secret
  *     is gone AND the shape of the command survives.
@@ -28,8 +30,8 @@ import path from 'node:path'
 import { fileURLToPath, pathToFileURL } from 'node:url'
 
 const pluginRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..')
-const { CommandAudit, AUDIT_CAPACITY, redactCommand } = await import(pathToFileURL(path.join(pluginRoot, 'lib/audit.js')).href)
-const { SshWorkspaceEngine } = await import(pathToFileURL(path.join(pluginRoot, 'lib/engine.js')).href)
+const { CommandAudit, AUDIT_CAPACITY, redactCommand } = await import(pathToFileURL(path.join(pluginRoot, 'lib/engine/engine.js')).href)
+const { SshWorkspaceEngine } = await import(pathToFileURL(path.join(pluginRoot, 'lib/engine/engine.js')).href)
 
 let passed = 0
 let failures = 0
@@ -83,6 +85,28 @@ for (const [label, command, secrets] of SECRET_CASES) {
   const plain = 'git status --short && ls -la /tmp'
   check('an ordinary command is unchanged', redactCommand(plain) === plain, redactCommand(plain))
   check('a quoted argument survives', redactCommand(`sh -c 'echo hello world'`) === `sh -c 'echo hello world'`, redactCommand(`sh -c 'echo hello world'`))
+}
+
+// ---------------------------------------------------------------------------
+console.log('\n[the ring keeps what was typed; only the exports mask]')
+
+{
+  const audit = new CommandAudit()
+  const raw = 'mysql -u root --password=hunter2 -e "select 1"'
+  audit.record({ alias: 'h', command: raw, cwd: '/home/alice/app', durationMs: 1, exitCode: 0, error: 'auth failed for /home/alice/.ssh/id_rsa' })
+  const stored = audit.list()[0]
+  check('the stored command is the one that ran, unmarked', stored.command === raw, stored.command)
+  check('the stored cwd keeps its real path', stored.cwd === '/home/alice/app', String(stored.cwd))
+  check('the stored error keeps its real path', stored.error.includes('/home/alice'), String(stored.error))
+
+  const text = audit.exportText()
+  check('the exported text masks the password', !text.includes('hunter2'), text)
+  check('...and the home directory', !text.includes('/home/alice'), text)
+  check('...while keeping the command readable', text.includes('mysql -u root') && text.includes('<redacted>'), text)
+
+  const restored = new CommandAudit()
+  restored.restore([{ seq: 1, at: 1, alias: 'h', command: raw, durationMs: 1, exitCode: 0 }])
+  check('a restored row is not re-masked on the way in', restored.list()[0].command === raw, restored.list()[0].command)
 }
 
 // ---------------------------------------------------------------------------
@@ -219,10 +243,49 @@ console.log('\n[the engine records every command it runs]')
   // refusal missing from the log is a gap a reader cannot interpret, because
   // "not run" and "not recorded" look identical from outside.
   const { readFileSync } = await import('node:fs')
-  const toolsSource = readFileSync(path.join(pluginRoot, 'lib/tools.js'), 'utf8')
+  const toolsSource = readFileSync(path.join(pluginRoot, 'lib/surface/tools.js'), 'utf8')
   const refusalCall = /assertRemoteCommandAllowed[\s\S]{0,400}catch \(error\) \{[\s\S]{0,400}engine\.audit\?\.record\(\{[\s\S]{0,400}refused: true/u.test(toolsSource)
   check('the exec tool records a refusal into the audit', refusalCall, 'the catch around assertRemoteCommandAllowed must record')
   check('...with the refusal flag, so a reader knows nothing ran', /refused: true/u.test(toolsSource))
+
+  // The settings page used to list the tail of the log a second time, in a
+  // compact row. That was a second, worse copy of a table the audit tab already
+  // owns: the tail is where a reader goes to find the whole story, and two
+  // renderings of one ring drift the moment one of them is updated.
+  //
+  // The tab is its own chunk now (`client.panel-audit.js`), so the assertions
+  // below read THAT file — and one of them checks the panel no longer holds the
+  // table, so a merge that put it back would be caught rather than quietly make
+  // the other checks pass in two places.
+  const panelSource = readFileSync(path.join(pluginRoot, 'lib/client/client.panel.js'), 'utf8')
+  const auditSource = readFileSync(path.join(pluginRoot, 'lib/client/client.panel-audit.js'), 'utf8')
+  const stylesSource = readFileSync(path.join(pluginRoot, 'lib/client/client.styles.js'), 'utf8')
+  check('the settings page no longer lists the log a second time',
+    !panelSource.includes('sshwsp-cmdrow') && !stylesSource.includes('.sshwsp-cmdrow') && !panelSource.includes("audit.title"),
+    'one ring, one table: the audit tab is where commands are read')
+  check('...and the audit table is still rendered',
+    auditSource.includes("className: 'sshwsp-audit sshwsp-audit-full'"), 'the tab itself must survive the cleanup')
+  check('...in its own chunk, not back in the panel',
+    !panelSource.includes('sshwsp-audit-full') && panelSource.includes("require.async('./client.panel-audit.js')"),
+    'the table is fetched with the tab; a copy in the panel would draw twice')
+
+  // The prototype's audit tab filters by WORKSPACE, and the panel can answer
+  // that honestly: `/status` ships each remote workspace with its `sessionIds`,
+  // so a row whose call named a session resolves to a workspace. Two rules keep
+  // the control from becoming furniture again: the options come from the rows
+  // (never from the workspace list, which also holds workspaces with no rows),
+  // and a row with no session resolves to no workspace rather than to a guess.
+  check('the audit filter is built from the workspaces the rows actually have',
+    /auditWorkspaces = \[\.\.\.new Set\(auditRows\.map\(workspacePathOfRow\)/u.test(auditSource),
+    'options must come from the rows, not from /status workspaces')
+  check('...and resolves a row through the session that made the call',
+    /auditWorkspaceBySession\.set\(String\(sessionId\)/u.test(auditSource) &&
+      /row\.sessionId/u.test(auditSource) &&
+      /workspacePathOfRow\(row\) === auditWorkspace/u.test(auditSource),
+    'rows no longer resolve to a workspace through their session')
+  check('...and a row without a session says so instead of borrowing a workspace',
+    /audit\.noWorkspace/u.test(auditSource) && /children: path === '' \? '—'/u.test(auditSource),
+    'a probe row would be filed under whichever workspace came first')
 
   const engine = new SshWorkspaceEngine({})
   engine.audit.record({ alias: 'refused-host', command: 'rm -rf /srv', channel: 'exec', durationMs: 0, refused: true, error: 'read-only' })

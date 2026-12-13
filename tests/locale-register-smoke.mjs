@@ -22,9 +22,9 @@
  * Run: node tests/locale-register-smoke.mjs
  */
 
-import { readFileSync } from 'node:fs'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
+import { clientSource } from './support/client-source.mjs'
 
 const here = path.dirname(fileURLToPath(import.meta.url))
 const pluginRoot = path.resolve(here, '..')
@@ -43,7 +43,7 @@ function check (name, condition, detail) {
 
 console.log('\n=== locale register smoke ===\n')
 
-const source = readFileSync(path.join(pluginRoot, 'lib/client.js'), 'utf8')
+const source = clientSource(pluginRoot)
 
 /** Slice the source of the zh dictionary literal by brace matching. */
 function dictionaryLiteral (name) {
@@ -161,6 +161,94 @@ check(
 // No zh value may render as a key: guard the whole table, not just two keys.
 const leaking = zhKeys.filter((k) => makeTranslate(echoBound, zh)(k) === k)
 check('no key renders raw through the fallback path', leaking.length === 0, leaking.join(', '))
+
+// ---------------------------------------------------------------------------
+console.log('\n[dynamic key families]')
+
+// The audit and toast labels interpolate their keys. A literal-only sweep
+// would incorrectly report every member of those families as unused.
+//
+// The rule this section pins: a dictionary key is accounted for either by a
+// quoted occurrence OUTSIDE the two tables, or by a declared family that covers
+// it. Both halves matter — the first is what a literal-only sweep can see, and
+// the second is what that sweep got wrong.
+
+/** The half-open [start, end) span of a dictionary literal, braces included. */
+function dictionarySpan (name) {
+  const start = source.indexOf(`const ${name} = {`)
+  if (start < 0) throw new Error(`client.js does not define ${name}`)
+  const open = source.indexOf('{', start)
+  let depth = 0
+  for (let i = open; i < source.length; i += 1) {
+    if (source[i] === '{') depth += 1
+    else if (source[i] === '}') {
+      depth -= 1
+      if (depth === 0) return [start, i + 1]
+    }
+  }
+  throw new Error(`unbalanced braces in ${name}`)
+}
+
+// Everything but the two tables: a key mentioned only inside them is defined,
+// never used, and that distinction is the whole subject of this section.
+const spans = [dictionarySpan('zh'), dictionarySpan('en')].sort((a, b) => a[0] - b[0])
+const outsideDictionaries =
+  source.slice(0, spans[0][0]) + source.slice(spans[0][1], spans[1][0]) + source.slice(spans[1][1])
+
+// Prefixes built by interpolation at a real call site.
+const interpolated = [...new Set(
+  [...outsideDictionaries.matchAll(/(?:\bt|translate|toastLabel)\(\s*`([^`$]*)\$\{/gu)].map((m) => m[1]),
+)].sort()
+
+// A new member is a new entry in BOTH tables, not a new literal call site.
+const FAMILIES = {
+  // The diagnostics ring's KINDS, as `lib/core/diagnostics.js` spells them: the
+  // suffix IS the recorded kind, so `remote-skills` keeps its hyphen.
+  'audit.kind.': ['connect', 'disconnect', 'reconnect', 'degraded', 'forward', 'upstream', 'seam', 'ownership', 'remote-skills', 'write'],
+  'toast.': ['details', 'copy', 'retry'],
+}
+const declared = Object.keys(FAMILIES).sort()
+
+check(
+  'every interpolated key family is declared here, so its members are not mistaken for dead keys',
+  declared.length === interpolated.length && declared.every((p, i) => p === interpolated[i]),
+  `interpolated=${JSON.stringify(interpolated)} declared=${JSON.stringify(declared)}`,
+)
+
+for (const [prefix, suffixes] of Object.entries(FAMILIES)) {
+  for (const suffix of suffixes) {
+    const key = prefix + suffix
+    check(
+      `${key} exists in both dictionaries with real text`,
+      Object.hasOwn(zh, key) && Object.hasOwn(en, key) && zh[key] !== key && en[key] !== key,
+      Object.hasOwn(zh, key) ? `zh=${JSON.stringify(zh[key])} en=${JSON.stringify(en[key])}` : 'absent',
+    )
+  }
+}
+
+// Connection rows now select explicit labels. Keep their status and error
+// paths covered independently of the interpolated families above.
+for (const key of [
+  'connections.connected', 'connections.idle', 'connections.autoConnecting', 'connections.failed',
+  'panel.storeError', 'panel.refreshError', 'panel.empty', 'panel.emptyHint', 'panel.skipped',
+  'hosts.connectFail', 'hostImport.error', 'forwards.allHostsOff',
+]) {
+  check(`${key} has both translations`, [zh, en].every(table => table[key]?.trim() && table[key] !== key))
+}
+
+const familyCovered = new Set(
+  Object.entries(FAMILIES).flatMap(([prefix, suffixes]) => suffixes.map((s) => prefix + s)),
+)
+// The lazy forwards chunk is loaded only after a user opens that tab, so it is
+// outside clientSource's boot-chunk source slice. Keep its literal UI label
+// explicit above rather than misclassifying it as dead dictionary data.
+familyCovered.add('forwards.allHostsOff')
+const unaccounted = zhKeys.filter((k) => !outsideDictionaries.includes(`'${k}'`) && !familyCovered.has(k))
+check(
+  'no dictionary key is both unquoted and outside every declared family',
+  unaccounted.length === 0,
+  `${JSON.stringify(unaccounted)} — a key built by interpolation needs a family entry, not deletion`,
+)
 
 // ---------------------------------------------------------------------------
 console.log(`\n=== ${passes.length} passed, ${failures.length} failed ===\n`)

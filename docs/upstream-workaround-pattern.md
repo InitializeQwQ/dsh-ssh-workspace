@@ -33,7 +33,7 @@
 - **用户可见的损坏**（会话打不开、数据错、功能整个消失）→ 值得付这套成本；
 - **体验略差**（慢一点、提示不够友好、少一个便捷操作）→ 不值得。
 
-这一条比机制本身更值得传播。本插件的 `UPSTREAM-1` 之所以配得上约 500 行模块加两个测试套件，是因为它失效时用户看到的是「历史加载失败」，而且报错完全指不向真正原因。同样体量的机制套在一个「提示文案不够好」的补丁上，就是纯粹的工程浪费。
+这一条比机制本身更值得传播。本插件的 `UPSTREAM-1` 之所以配得上约 670 行模块加两个测试套件，是因为它失效时用户看到的是「历史加载失败」，而且报错完全指不向真正原因。同样体量的机制套在一个「提示文案不够好」的补丁上，就是纯粹的工程浪费。
 
 ## 一个模式的七件套
 
@@ -162,7 +162,7 @@ path.isAbsolute = current
 
 结论：`info` 进了无人读的缓冲，`warn`/`error` 只在启动崩溃时被顺便打印。**写 `logger.debug` 和写注释是等效的。**
 
-所以「退役信号」必须走一条真正能到达的通道。在本插件里那是 `lib/diagnostics.js`：一个有界环形缓冲，经 `ssh_workspace_status` 工具和面板 status 路由暴露。上游一修好，状态里就出现：
+所以「退役信号」必须走一条真正能到达的通道。在本插件里那是 `lib/core/diagnostics.js`：一个有界环形缓冲，经 `ssh_workspace_status` 工具和面板 status 路由暴露。上游一修好，状态里就出现：
 
 ```
 upstream workaround OBSOLETE: UPSTREAM-1-working-directory-isAbsolute — ...
@@ -206,7 +206,7 @@ upstream workaround OBSOLETE: UPSTREAM-1-working-directory-isAbsolute — ...
 
 诚实地说清成本，否则它会被滥用：
 
-本插件的 `UPSTREAM-1` 单实例的固定成本是 **约 500 行模块 + 两个测试套件（66 + 18 项断言）+ 三页文档**，对抗的是上游**一行**写法。
+本插件的 `UPSTREAM-1` 单实例的固定成本是 **约 670 行模块 + 两个测试套件（49 + 73 项断言）+ 三页文档**，对抗的是上游**一行**写法。
 
 这个比例在本次是划算的，因为它的失效形态是「用户可见的、整体性的、报错指向错误的」。但它绝不意味着所有小补丁都该配这套东西。
 
@@ -217,8 +217,8 @@ upstream workaround OBSOLETE: UPSTREAM-1-working-directory-isAbsolute — ...
 | 项 | 状态 |
 | --- | --- |
 | 登记的补丁数 | **1**（`UPSTREAM-1-working-directory-isAbsolute`） |
-| 探测状态 | 六态（`PROBE`），见 `lib/patch-projection.js` |
-| 退役判据 | 接受 **且** 证明读了 `isAbsolute` 绑定（`lib/path-binding.js`） |
+| 探测状态 | 六态（`PROBE`），见 `lib/patch/patch-projection.js` |
+| 退役判据 | 接受 **且** 证明读了 `isAbsolute` 绑定（`lib/patch/patch-projection.js` 的 `observePathBindingReads`） |
 | 退役信号通道 | `ssh_workspace_status` 的 `upstreamWorkarounds` 字段 + `upstream` 事件 |
 | 反向测试 | `tests/projection-real-smoke.mjs` 第一节（真实宿主 schema，红 = 删补丁） |
 | 手工验证开关 | `DSH_SSH_WORKSPACE_DISABLE_UPSTREAM_WORKAROUNDS=1` |

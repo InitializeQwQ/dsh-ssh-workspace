@@ -20,6 +20,7 @@
 import { readFileSync } from 'node:fs'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
+import { clientSource } from './support/client-source.mjs'
 
 const here = path.dirname(fileURLToPath(import.meta.url))
 const pluginRoot = path.resolve(here, '..')
@@ -38,7 +39,7 @@ function check (name, condition, detail) {
 
 console.log('\n=== backdrop dismiss smoke ===\n')
 
-const source = readFileSync(path.join(pluginRoot, 'lib/client.js'), 'utf8')
+const source = clientSource(pluginRoot)
 
 /** Pull the helper out of the client source by brace matching. */
 function extractFunction (name) {
@@ -184,17 +185,35 @@ check('the helper is declared in the factory scope beside the components, not at
 
 console.log('\n[wiring]')
 
-const backdrops = [...source.matchAll(/className: 'sshwsp-backdrop'[^\n]*/g)].map(match => match[0])
-check('all seven dialog backdrops were found', backdrops.length === 7, `${backdrops.length} found`)
+// The window reaches past the end of the line on purpose: a backdrop whose
+// props are spread over several lines is still one backdrop, and matching only
+// to the newline would quietly stop checking it.
+const backdrops = [...source.matchAll(/className: 'sshwsp-backdrop'[\s\S]{0,120}?children:/gu)].map(match => match[0])
+// Five: the host editor, the directory browser, the report, the add-workspace
+// flow, and the host power-off confirmation. The count is asserted so a new
+// dialog cannot be added without wiring the helper — the number is the
+// assertion, not a detail.
+//
+// It used to be five and then dropped to four: the file editor stopped being a
+// modal (it is an inline overlay on the preview body now, so it portals nowhere
+// and has no backdrop). The host power dialog brought the fifth back, so the
+// check right below still pins the editor's absence.
+// Import, host details and host actions add three more dialogs.
+check('all eight dialog backdrops were found', backdrops.length === 8, `${backdrops.length} found`)
 check('no backdrop still dismisses on a raw onClick',
   backdrops.every(line => !/onClick/.test(line)),
   backdrops.filter(line => /onClick/.test(line)).join(' | '))
 check('every backdrop spreads backdropDismiss',
-  backdrops.length === 7 && backdrops.every(line => line.includes('...backdropDismiss(')),
+  backdrops.length === 8 && backdrops.every(line => line.includes('...backdropDismiss(')),
   backdrops.join(' | '))
 check('the helper is wired at every floating surface',
-  (source.match(/\.\.\.backdropDismiss\(/gu) ?? []).length === 8,
+  (source.match(/\.\.\.backdropDismiss\(/gu) ?? []).length === 9,
   `${(source.match(/\.\.\.backdropDismiss\(/gu) ?? []).length} call(s)`)
+// The editor chunk registers in the document-preview action slot. If it ever
+// grows a backdrop again, it belongs in the count above; until then it must
+// not have one, or the two lists disagree and one of them is wrong.
+check('the file editor is not a backdrop surface',
+  !/sshwsp-backdrop/u.test(readFileSync(path.join(pluginRoot, 'lib', 'client', 'client.editor.js'), 'utf8')))
 
 console.log('\n[wiring: each dialog keeps its own busy guard]')
 
@@ -231,7 +250,7 @@ function guardOf (componentName) {
     'the browse-only dialog still intercepts Escape for a selection it does not have')
   check('DirectoryBrowser spreads that guarded callback',
     browser.includes('...backdropDismiss(dismissBackdrop)'))
-  // The queue popover is another backdropDismiss site: it is anchored to a
+  // The queue popover is the fifth backdropDismiss site: it is anchored to a
   // button rather than centred, but it is dismissed by the same rule — press
   // AND release outside — so it must not grow a second implementation.
   check('the transfer popover uses the same outside-click rule',
@@ -257,7 +276,7 @@ console.log('\n[the dialog body still stops propagation-free dismissal]')
 {
   const panels = [...source.matchAll(/className: 'sshwsp-dialog[^']*'[\s\S]{0,400}?onClick: \((?:event|e)\) => (?:event|e)\.stopPropagation\(\)/gu)]
   check('every dialog panel still stops its own clicks (unchanged)',
-    panels.length === 4, `${panels.length} panel(s)`)
+    panels.length === 5, `${panels.length} panel(s)`)
 }
 
 console.log(`\n=== ${passes.length} passed, ${failures.length} failed ===`)

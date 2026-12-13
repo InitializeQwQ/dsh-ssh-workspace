@@ -43,12 +43,26 @@ const TARGET = path.join(root, 'docs', 'development.md')
 const BEGIN = '<!-- doc-numbers:begin -->'
 const END = '<!-- doc-numbers:end -->'
 
-/** Read a file, or '' when it does not exist. */
-function readOrEmpty (file) {
+/**
+ * Read a file that must exist, or fail loudly.
+ *
+ * There is deliberately no `readOrEmpty` beside this. A reader that answers ''
+ * for a missing file does not report "missing": it reports an empty answer, and
+ * every caller then turns that into a number (0 tools), a passing claim (over
+ * an empty set), or a second error that names the wrong thing. A moved or
+ * renamed file has to turn into a red gate that names the file.
+ *
+ * @param {string} file - the file to read.
+ * @returns {string} the file's text.
+ * @throws {Error} when the file cannot be read.
+ */
+function readRequired (file) {
   try {
     return fs.readFileSync(file, 'utf8')
-  } catch {
-    return ''
+  } catch (error) {
+    throw new Error(
+      `doc-numbers: cannot read ${path.relative(root, file)} — the figure it feeds would be silently wrong (${error.code ?? error.message})`
+    )
   }
 }
 
@@ -89,9 +103,23 @@ export function countTools (source) {
  * @returns {number} the patch module count.
  */
 export function countPatches () {
-  return fs.readdirSync(path.join(root, 'lib'))
-    .filter(name => name.startsWith('patch-') && name.endsWith('.js'))
-    .length
+  return patchModules().length
+}
+
+/**
+ * The patch modules, as paths relative to `lib/`.
+ *
+ * The family is a naming convention (`patch-*.js`), not a folder, so it is
+ * FOUND by walking rather than assumed to sit at the top level. What the figure
+ * reports is a fact about the source; where the files happen to live is a
+ * detail of the layout, and it is derived below so the table's `source` column
+ * cannot go on naming a folder that no longer holds them.
+ *
+ * @returns {string[]} relative patch module paths, sorted.
+ */
+export function patchModules () {
+  return moduleFiles(path.join(root, 'lib'))
+    .filter(name => path.posix.basename(name).startsWith('patch-') && name.endsWith('.js'))
 }
 
 /**
@@ -104,19 +132,101 @@ export function countPatches () {
  * @returns {string[]} suite names in run order.
  */
 export function suiteNames () {
-  const source = readOrEmpty(path.join(root, 'tests', 'run.mjs'))
+  const source = readRequired(path.join(root, 'tests', 'run.mjs'))
   const block = /const SUITES = \[([\s\S]*?)\]/u.exec(source)
-  if (block === null) return []
+  if (block === null) {
+    throw new Error('doc-numbers: tests/run.mjs has no `const SUITES = [...]` list — the suite count cannot be computed')
+  }
   return [...block[1].matchAll(/'([^']+)'/gu)].map(match => match[1])
 }
 
 /**
- * Count the modules under `lib/`.
+ * The route module sources, wherever they live.
  *
+ * The family is a folder: `lib/routes/` holds the composition point, the
+ * descriptor table and every handler module. Reading only one of them would
+ * make the count silently drop as a handler moved — a figure that changes
+ * because of a refactor is a figure nobody trusts afterwards.
+ *
+ * Every `.js` under the directory is read, in sorted order, so a new module is
+ * counted without anyone updating a list here.
+ *
+ * @returns {string[]} the route module sources.
+ */
+export function routeSources () {
+  const directory = path.join(root, 'lib', 'routes')
+  return moduleFiles(directory).map(name => readRequired(path.join(directory, ...name.split('/'))))
+}
+
+/**
+ * Count the modules under `lib/`, subdirectories included.
+ *
+ * `lib/client/` and `lib/routes/` hold real modules; counting only the top level
+ * would make the figure fall whenever a file moved into one of them, which is
+ * exactly the kind of drift this table exists to prevent.
+ *
+ * @param {string} [directory] - the directory to walk; defaults to `lib/`.
  * @returns {number} module count.
  */
-export function countModules () {
-  return fs.readdirSync(path.join(root, 'lib')).filter(name => name.endsWith('.js')).length
+export function countModules (directory = path.join(root, 'lib')) {
+  return moduleFiles(directory).length
+}
+
+/**
+ * Every `.js` module under a directory, as paths relative to it.
+ *
+ * A module that moved into a subfolder is still a module of this plugin, so the
+ * walk is recursive and the answer is a relative path rather than a bare name —
+ * two folders can hold a same-named file, and a caller that has to say WHICH one
+ * it found cannot do that with a basename.
+ *
+ * @param {string} directory - the directory to walk.
+ * @returns {string[]} relative module paths, POSIX separators, sorted.
+ * @throws {Error} when the directory cannot be read.
+ */
+export function moduleFiles (directory) {
+  let entries
+  try {
+    entries = fs.readdirSync(directory, { withFileTypes: true })
+  } catch (error) {
+    throw new Error(
+      `doc-numbers: cannot list ${path.relative(root, directory)} — every figure derived from it would be silently wrong (${error.code ?? error.message})`
+    )
+  }
+  const found = []
+  for (const entry of entries) {
+    if (entry.isDirectory()) {
+      for (const nested of moduleFiles(path.join(directory, entry.name))) {
+        found.push(path.posix.join(entry.name, nested))
+      }
+    } else if (entry.isFile() && entry.name.endsWith('.js')) {
+      found.push(entry.name)
+    }
+  }
+  return found.sort()
+}
+
+/**
+ * The one module of `lib/` whose basename is `name`.
+ *
+ * Found rather than assumed, so a module that moves into a subfolder keeps its
+ * figure instead of turning it into a silent zero. Zero or several matches are
+ * both errors: "not there" and "there twice" are different defects, and neither
+ * is something a count should paper over.
+ *
+ * @param {string} name - the module's basename, e.g. `tools.js`.
+ * @returns {string} its absolute path.
+ * @throws {Error} when the module is missing or ambiguous.
+ */
+export function findModule (name) {
+  const matches = moduleFiles(path.join(root, 'lib'))
+    .filter(relative => path.posix.basename(relative) === name)
+  if (matches.length !== 1) {
+    throw new Error(
+      `doc-numbers: expected exactly one lib/**/${name}, found ${matches.length} — the figure it feeds cannot be computed`
+    )
+  }
+  return path.join(root, 'lib', ...matches[0].split('/'))
 }
 
 /**
@@ -126,21 +236,36 @@ export function countModules () {
  * @returns {string} the marked region, markers included.
  */
 export function renderNumbers (options = {}) {
-  const routes = countRoutes(readOrEmpty(path.join(root, 'lib', 'routes.js')))
-  const tools = countTools(readOrEmpty(path.join(root, 'lib', 'tools.js')))
-  const patches = countPatches()
+  const routes = routeSources().reduce((total, source) => total + countRoutes(source), 0)
+  const toolsPath = findModule('tools.js')
+  const tools = countTools(readRequired(toolsPath))
+  const patchFiles = patchModules()
+  const patches = patchFiles.length
   const modules = countModules()
   const suites = suiteNames()
+  // The `source` column names where the figure was read FROM, so it is derived
+  // from the paths actually used. A hardcoded `lib/surface/tools.js` would keep pointing
+  // at a file that moved, which reads as "the count is wrong" rather than "the
+  // label is stale" — and the number itself would already have thrown above.
+  const toolsSource = path.relative(root, toolsPath).split(path.sep).join('/')
+  // The patch family is one convention that could be spread over more than one
+  // folder (a split family is a layout choice, not a defect), so the column only
+  // names a folder when every patch module sits in the same one.
+  const patchFolders = new Set(patchFiles.map(name => path.posix.dirname(name)))
+  const [patchFolder] = patchFolders
+  const patchSource = patchFolders.size === 1 && patchFolder !== '.'
+    ? `\`lib/${patchFolder}/patch-*.js\``
+    : '`lib/patch-*.js`'
   const lines = [
     BEGIN,
     '<!-- generated by scripts/doc-numbers.mjs — do not edit by hand -->',
     '',
     '| figure | value | source |',
     '| --- | --- | --- |',
-    `| HTTP routes | ${routes} | \`lib/routes.js\` |`,
-    `| model-facing tools | ${tools} | \`lib/tools.js\` |`,
-    `| upstream patch modules | ${patches} | \`lib/patch-*.js\` |`,
-    `| modules under \`lib/\` | ${modules} | directory listing |`,
+    `| HTTP routes | ${routes} | \`lib/routes/\` |`,
+    `| model-facing tools | ${tools} | \`${toolsSource}\` |`,
+    `| upstream patch modules | ${patches} | ${patchSource} |`,
+    `| modules under \`lib/\` | ${modules} | recursive listing |`,
     `| test suites | ${suites.length} | \`tests/run.mjs\` |`,
   ]
   if (typeof options.assertions === 'number' && Number.isInteger(options.assertions)) {
@@ -205,9 +330,11 @@ function main () {
   const sampledAtIndex = args.indexOf('--sampled-at')
   const sampledAt = sampledAtIndex >= 0 ? args[sampledAtIndex + 1] : undefined
 
-  const document = readOrEmpty(TARGET)
-  if (document === '') {
-    console.error(`doc-numbers: ${path.relative(root, TARGET)} does not exist`)
+  let document
+  try {
+    document = fs.readFileSync(TARGET, 'utf8')
+  } catch (error) {
+    console.error(`doc-numbers: cannot read ${path.relative(root, TARGET)} (${error.code ?? error.message})`)
     process.exit(1)
   }
   // A sampled number cannot be regenerated from the source — it comes from a
@@ -242,7 +369,7 @@ function main () {
 
   fs.writeFileSync(TARGET, expected)
   const suites = suiteNames()
-  console.log(`doc-numbers: wrote ${path.relative(root, TARGET)} (${suites.length} suites, ${countRoutes(readOrEmpty(path.join(root, 'lib', 'routes.js')))} routes)`)
+  console.log(`doc-numbers: wrote ${path.relative(root, TARGET)} (${suites.length} suites, ${routeSources().reduce((total, source) => total + countRoutes(source), 0)} routes)`)
 }
 
 // Only run when invoked directly, so the exports stay importable by a suite.

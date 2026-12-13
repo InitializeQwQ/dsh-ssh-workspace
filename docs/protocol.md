@@ -42,7 +42,7 @@ ssh://<主机别名>/<远端绝对路径>
 | 远端 | `path` 是 `ssh://` 拼写 | 已挂载根 + 该主机 `/tmp`，且工作区已启用 | `assertRemoteFence` 栅栏子项（不是父目录） |
 | 本地 | `path` 不是 `ssh://` 且是绝对路径 | **只取自会话/策略**（`workspaceRoot` 或会话 `header.cwd`），请求里的 `root` 仅用于识别会话 | `realpath(root)` + `realpath(target)` 词法包含，防符号链接逃逸；目标必须是目录；子项用非递归 `mkdir`，已存在答复 409 |
 
-两半都先过 `mutationNameRefusal`（单个路径段、拒绝 `.` `..` 与分隔符）与 `assertMutationAllowed`（`read-only` → `FS_SANDBOX_DENIED`；会话无法识别 → `FS_PERMISSION_DENIED`），再碰文件系统。会话工作区是远端时，本地路径直接 403——本地路径不可能属于一个远端工作区。
+两半都先过 `mutationNameRefusal`（单个路径段、拒绝 `.` `..` 与分隔符）与 `assertMutationAllowed`（`read-only` → `FS_SANDBOX_DENIED`；会话无法识别 → `FS_PERMISSION_DENIED`），再碰文件系统。拒绝时回答带 `code` 与 `readOnlyReason`（`'read-only'` / `'unrecognised-mode'`），`mutation-policy` 同样回 `readOnlyReason` 与 `modeRecognised`——「读不懂的模式」不再被折叠成「用户开了只读」。会话工作区是远端时，本地路径直接 403——本地路径不可能属于一个远端工作区。
 
 这道围栏之外还有两道**独立的**围栏：
 
@@ -58,7 +58,7 @@ ssh://<主机别名>/<远端绝对路径>
    `docs/features.md` 的「工作区内的修改算不算数」）。落在会话工作区**且 `/tmp` 之外**的目标是
    `FS_SANDBOX_DENIED`，文案点名会话工作区与出路。挂载围栏是另一道：它问的是「这个目录被服务吗」。
    **命令执行面**（`ssh_workspace_exec` / 持久 shell / workdir 为 `ssh://` 的 bash、pwsh / cwd 为
-   `ssh://` 的终端）另走 `lib/mode-gate.js`：`read-only` 与**任何读不懂的模式**下直接拒绝，不做围栏尝试——本机内核边界跨不过
+   `ssh://` 的终端）另走 `lib/core/mode-gate.js`：`read-only` 与**任何读不懂的模式**下直接拒绝，不做围栏尝试——本机内核边界跨不过
    SSH，没有可交给它的 `workspaceRoot`。终端的判定分两处时机：开 PTY 时拒绝（不建通道），以及此后
    **每次写入**重新判定（已开着的终端在切成 `read-only` 后停止接受命令，控制字节与关闭除外）。
    `workspace-write` 下命令**不会**被收窄到会话工作区：限制一个**进程**需要内核边界，而它跨不过 SSH。
@@ -92,7 +92,7 @@ ssh://<主机别名>/<远端绝对路径>
 
 ## 本机 scheme 的前缀规则
 
-`local:` 这类前缀名由 `lib/passthrough.js` 定义——**规则只有那一份**，服务端校验、路由
+`local:` 这类前缀名由 `lib/fs/passthrough.js` 定义——**规则只有那一份**，服务端校验、路由
 错误文案、面板提示与本文件都从它派生，面板通过 `/status` 的 `passthrough.schemeRules`
 拿到同一张表，不再保存第二份正则或保留名清单：
 

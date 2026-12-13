@@ -13,14 +13,28 @@
  * Run: node tests/routes-smoke.mjs
  */
 
-import { readFileSync } from 'node:fs'
+import { mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs'
+import { spawnSync } from 'node:child_process'
+import { routeSource } from './support/route-source.mjs'
+import { reaches } from './support/module-graph.mjs'
 import { createServer as createHttpServer, request as httpRequest } from 'node:http'
 import { createServer } from 'node:net'
 import os from 'node:os'
 import path from 'node:path'
 import { fileURLToPath, pathToFileURL } from 'node:url'
 
+import { createHost } from './support/plugin-host.mjs'
+import { fakeUploadEngine } from './support/fake-upload-sftp.mjs'
+import { clientSource } from './support/client-source.mjs'
+
 const pluginRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..')
+
+// The fence resolves the deepest EXISTING ancestor and requires it to sit
+// inside the mount, so the double must know the mount root exists: on a real
+// host `/srv` is a directory whether or not anything has been uploaded under
+// it yet. Only the root is implied — deeper directories still get created,
+// which is exactly what the `mkdirs` assertions check.
+const mountedEngine = (files, dirs = new Set()) => fakeUploadEngine(files, new Set(['/srv', ...dirs]))
 
 let passed = 0
 let failures = 0
@@ -36,7 +50,7 @@ console.log('\n=== routes smoke ===\n')
 // ---------------------------------------------------------------------------
 // Bare-identifier audit (runs even when the DSH tree is absent)
 //
-// routes.js cannot be imported without @deepseek-ai/dsh-fs, so this suite
+// The route family cannot be imported without @deepseek-ai/dsh-fs, so this suite
 // skips on a plain checkout. That skip is exactly how a real bug shipped: the
 // upload handler called `remoteParentOf`/`sftpUnlink`, which live in
 // transfer.js and were never imported — the suite was green because it only
@@ -46,7 +60,7 @@ console.log('\n=== routes smoke ===\n')
 // transfer routes call is imported or declared in the module.
 // ---------------------------------------------------------------------------
 {
-  const source = readFileSync(path.join(pluginRoot, 'lib/routes.js'), 'utf8')
+  const source = routeSource(pluginRoot)
   const declared = new Set()
   const imported = new Set()
   for (const m of source.matchAll(/\bimport\s*\{([^}]+)\}\s*from/g)) {
@@ -69,16 +83,40 @@ console.log('\n=== routes smoke ===\n')
     return !(declared.has(helper) || imported.has(helper))
   })
   for (const helper of missing) {
-    check(`routes.js can resolve ${helper}()`, false, 'called but neither declared nor imported')
+    check(`the route family can resolve ${helper}()`, false, 'called but neither declared nor imported')
   }
   if (missing.length === 0) {
     check('every SFTP helper the transfer routes call is imported', true)
   }
 }
 
-// routes.js pulls the SFTP primitives from remote-fs.js, which resolves the DSH
+// The route family pulls the SFTP primitives from remote-fs.js, which resolves the DSH
 // peer packages; the suite needs the assembled tree even though it never opens
 // a connection.
+// ---------------------------------------------------------------------------
+// Dependency direction: the route layer does not reach the engine module
+//
+// `lib/routes/routes.js` used to take `shellQuote` from `../engine/engine.js`,
+// where it was only re-exported; the function is defined in `core/shared.js`.
+// The cost was invisible in the routes' own source: importing the engine
+// evaluates `requirePeer('ssh2')`, opens the host store and schedules
+// reconnects, so every suite that merely wanted the routes needed an ssh2 stub.
+// The claim proved here is transitive, because the bug was transitive.
+// ---------------------------------------------------------------------------
+{
+  const routeDir = path.join(pluginRoot, 'lib', 'routes')
+  const entries = readdirSync(routeDir).filter(name => name.endsWith('.js')).map(name => path.join(routeDir, name))
+  check('there is a route family to walk', entries.length >= 5, String(entries.length))
+  const result = reaches(entries, path.join(pluginRoot, 'lib', 'engine', 'engine.js'))
+  check('the route layer does not reach lib/engine/engine.js',
+    !result.reachable,
+    result.chain === null ? '' : result.chain.map(file => path.relative(pluginRoot, file)).join(' -> '))
+  // A walk that skipped an unresolvable edge could "prove" anything; an
+  // internal specifier that no longer resolves is itself a finding.
+  check('...and every internal import it walked resolved to a file',
+    result.missing.length === 0, JSON.stringify(result.missing.slice(0, 4)))
+}
+
 // ---------------------------------------------------------------------------
 // Provenance travels with the status payload
 // ---------------------------------------------------------------------------
@@ -87,7 +125,7 @@ console.log('\n=== routes smoke ===\n')
 // exactly where "the payload stopped carrying its ages" would go unnoticed. A
 // source check runs everywhere.
 {
-  const source = readFileSync(path.join(pluginRoot, 'lib', 'routes.js'), 'utf8')
+  const source = routeSource(pluginRoot)
   // Anchored on the exact property name AND the call, because a renamed field
   // (`provenanceDisabled: statusProvenance(...)`) satisfies "a statusProvenance
   // call exists" while the panel reads `status.provenance` and renders nothing.
@@ -98,7 +136,7 @@ console.log('\n=== routes smoke ===\n')
     /oldestProbe\(engine\)/u.test(source), 'no oldestProbe call')
   // The panel reads `status.provenance.capabilities`; a renamed field would make
   // it render nothing while every other assertion here still passed.
-  const client = readFileSync(path.join(pluginRoot, 'lib', 'client.js'), 'utf8')
+  const client = clientSource(pluginRoot)
   check('...under the name the panel reads',
     /status\.provenance\?\.capabilities/u.test(client), 'panel reads a different field')
 }
@@ -111,7 +149,58 @@ if (!coreRoot) {
 }
 process.env.DSH_PEER_ROOT = [coreRoot, process.env.DSH_PEER_ROOT].filter(Boolean).join(path.delimiter)
 
-const { makeRoutes, ROUTES } = await import(pathToFileURL(path.join(pluginRoot, 'lib/routes.js')).href)
+// ---------------------------------------------------------------------------
+// The dynamic half of the dependency-direction claim: the routes load with
+// `ssh2` unresolvable.
+//
+// The static walk above proves no import path reaches the engine module. This
+// proves the consequence in a real child process: a resolve hook REFUSES
+// `ssh2`, then the route family is imported. Before the fix this probe failed
+// inside `requirePeer('ssh2')` — which is exactly the reason those suites had to
+// ship a peer stub tree.
+//
+// `module.registerHooks` is the synchronous hook API (Node >= 22.15 / 23.5).
+// CI also runs Node 20, where the API does not exist; there the probe reports
+// that it did not run rather than pretending to have proved anything.
+// ---------------------------------------------------------------------------
+{
+  const probeDir = mkdtempSync(path.join(os.tmpdir(), 'sshwsp-routes-'))
+  try {
+    const script = path.join(probeDir, 'probe.mjs')
+    writeFileSync(script, `
+import module from 'node:module'
+if (typeof module.registerHooks !== 'function') {
+  console.log('dynamic: skipped (module.registerHooks is unavailable on this Node)')
+  process.exit(0)
+}
+module.registerHooks({
+  resolve (specifier, context, nextResolve) {
+    if (specifier === 'ssh2') throw new Error('ssh2 must not be loaded while importing the route layer')
+    return nextResolve(specifier, context)
+  },
+})
+const { makeRoutes } = await import(process.env.SSHWSP_ROUTES_URL)
+console.log('routes loaded with ssh2 unresolvable:', typeof makeRoutes)
+`, 'utf8')
+    const run = spawnSync(process.execPath, [script], {
+      encoding: 'utf8',
+      env: { ...process.env, SSHWSP_ROUTES_URL: pathToFileURL(path.join(pluginRoot, 'lib/routes/routes.js')).href },
+    })
+    const output = `${run.stdout ?? ''}${run.stderr ?? ''}`
+    const reason = output.split('\n').find(line => /ssh2|ERR_|Error:/u.test(line)) ?? output.trim().split('\n').slice(-2).join(' | ')
+    if (output.includes('dynamic: skipped')) {
+      console.log('  NOTE  the dynamic no-ssh2 probe did not run (Node without module.registerHooks)')
+    } else {
+      check('the route family imports in a process where ssh2 refuses to resolve',
+        run.status === 0 && output.includes('routes loaded with ssh2 unresolvable: function'),
+        reason)
+    }
+  } finally {
+    rmSync(probeDir, { recursive: true, force: true })
+  }
+}
+
+const { makeRoutes, ROUTES } = await import(pathToFileURL(path.join(pluginRoot, 'lib/routes/routes.js')).href)
 
 /** A response double that records what the handler wrote. */
 function fakeRes () {
@@ -160,138 +249,26 @@ function fakeReq (options = {}) {
   }
 }
 
-/** A fake engine that serves and accepts in-memory files. */
-function fakeEngine (files, directories = new Set()) {
-  const state = { opened: 0, closed: 0, renamed: [], unlinked: [], mkdirs: [], holds: 0, holdPeak: 0, inFlight: 0 }
-  return {
-    state,
-    async withSftp (_alias, work) {
-      // The record is passed to the callback the way the real engine passes it:
-      // `holds` is the sweeper's long-lived-consumer counter, and a streaming
-      // read pins it for as long as the generator is open (see openRemoteRead).
-      const record = { holds: 0, idleAt: Date.now(), inFlight: 0 }
-      state.record = record
-      state.inFlight += 1
-      try {
-        return await work({
-        stat (target, callback) {
-          if (directories.has(target)) {
-            callback(null, { size: 0, isDirectory: () => true, mode: 0o040755 })
-            return
-          }
-          if (!files.has(target)) { callback(Object.assign(new Error('no such file'), { code: 2 })); return }
-          const content = files.get(target)
-          callback(null, { size: content.length, isDirectory: () => false, mode: 0o100644 })
-        },
-        open (target, flags, callback) {
-          state.opened += 1
-          // Record what the route actually asked for. The upload path opens
-          // staging files with 'wx' (O_EXCL) so two concurrent uploads to one
-          // destination cannot share a staging name — a double that only knows
-          // 'w' would silently send that request down the READ branch, which is
-          // how this stub hid the flag change instead of verifying it.
-          state.openFlags = [...(state.openFlags ?? []), { target, flags }]
-          if (flags.includes('w')) {
-            // Writes go to a buffer the handle accumulates; publish renames it.
-            callback(null, { __content: Buffer.alloc(0), __write: true, __target: target })
-            return
-          }
-          // `r+` is a WRITE open too — it keeps the bytes already there and
-          // publishes them on close. The chunked upload transport depends on
-          // exactly that: chunk N reopens the staging file its predecessor
-          // closed, appends at an offset, and the last one renames it. A double
-          // that treated `r+` as read-only would deliver a file holding only the
-          // first chunk, which is the silent truncation this suite exists to
-          // catch.
-          if (flags.includes('r+')) {
-            const existing = files.get(target)
-            if (existing === undefined) { callback(Object.assign(new Error('no such file'), { code: 2 })); return }
-            callback(null, { __content: existing, __write: true, __target: target })
-            return
-          }
-          const content = files.get(target)
-          if (content === undefined) { callback(Object.assign(new Error('no such file'), { code: 2 })); return }
-          callback(null, { __content: content, __position: 0 })
-        },
-        write (handle, buffer, offset, length, position, callback) {
-          // `position` is honoured, not appended. The stub used to do
-          // `handle.__content = concat([__content, ...])`, which IGNORES the
-          // offset — so a route that wrote every chunk at offset 0 (the real bug
-          // that shipped: a 700 MB upload landed as one 64 KiB chunk while the
-          // response said `ok: true`) produced a correct-looking file here. A
-          // double that cannot represent the bug cannot catch it.
-          const start = typeof position === 'number' && position >= 0 ? position : handle.__content.length
-          const end = start + length
-          if (handle.__content.length < end) {
-            const grown = Buffer.alloc(end)
-            handle.__content.copy(grown, 0)
-            handle.__content = grown
-          }
-          buffer.copy(handle.__content, start, offset, offset + length)
-          state.writes = [...(state.writes ?? []), { position: start, length }]
-          callback(null)
-        },
-        read (handle, buffer, offset, length, position, callback) {
-          // The stream is live right now, so this is where the connection pin
-          // must be observable. Recording it here (rather than after the
-          // request returns) is the difference between "the hold was released"
-          // and "the hold was never taken".
-          state.holdsDuringStream = state.record?.holds ?? 0
-          const slice = handle.__content.subarray(position, position + length)
-          slice.copy(buffer, offset)
-          callback(null, slice.length, buffer)
-        },
-        close (_handle, callback) {
-          state.closed += 1
-          // A write handle publishes its bytes into the virtual filesystem on
-          // close, which is what makes the following rename carry real content.
-          // Without this the double loses every uploaded byte and the rename
-          // publishes an empty file.
-          if (_handle?.__write === true && typeof _handle.__target === 'string') {
-            files.set(_handle.__target, _handle.__content ?? Buffer.alloc(0))
-          }
-          callback(null)
-        },
-        mkdir (target, callback) { state.mkdirs.push(target); callback(null) },
-        // The upload fence walks the destination with `lstat` and asks the
-        // server to `realpath` the deepest existing component. This double has
-        // no symbolic links, so a resolved spelling is the spelling itself —
-        // enough to let an in-roots upload pass and to keep the walk honest
-        // about what exists.
-        lstat (target, callback) {
-          if (target === '/' || directories.has(target)) { callback(null, { mode: 0o040755, isDirectory: () => true }); return }
-          if (files.has(target)) { callback(null, { mode: 0o100644, isDirectory: () => false }); return }
-          callback(Object.assign(new Error('no such file'), { code: 2 }))
-        },
-        realpath (target, callback) {
-          if (target === '/') { callback(null, '/'); return }
-          if (!directories.has(target) && !files.has(target)) { callback(Object.assign(new Error('no such file'), { code: 2 }), null); return }
-          callback(null, target)
-        },
-        rename (from, to, callback) {
-          state.renamed.push([from, to])
-          const content = files.get(from) ?? Buffer.alloc(0)
-          files.delete(from)
-          files.set(to, content)
-          callback(null)
-        },
-        unlink (target, callback) { state.unlinked.push(target); files.delete(target); callback(null) },
-      }, record)
-      } finally {
-        state.inFlight -= 1
-      }
-    },
-  }
-}
-
 console.log('\n=== routes smoke ===\n')
 
-const engine = fakeEngine(new Map([
+const engine = mountedEngine(new Map([
   ['/srv/report.txt', Buffer.from('hello from the remote host')],
 ]), new Set(['/srv/subdir']))
 const forwards = { list: () => [], open: async () => ({}), close: () => false }
 const shells = { list: () => [], run: async () => ({}), close: () => 0 }
-const routes = makeRoutes({ engine, router: {}, forwards, shells, ctx: { get: () => undefined } })
+
+// Every remote read proves the target resolves inside a mounted root
+// (`0b402cc`), and production always has the router because the filesystem
+// bridge installs it at startup. The route tests therefore mount the same
+// `/srv` tree the fake host serves, so a valid request proves the fence PASSES
+// rather than merely that the answer is not 403.
+const mountedRouter = (roots = ['ssh://a/srv']) => ({
+  roots: new Set(roots),
+  listRoots: () => roots.slice(),
+  listDisabled: () => [],
+  assertEnabled () {},
+})
+const routes = makeRoutes({ engine, router: mountedRouter(), forwards, shells, ctx: { get: () => undefined } })
 const download = routes.find(route => route.path === ROUTES.download)
 
 check('the download route is registered', download !== undefined)
@@ -360,8 +337,8 @@ check('the transfer route is registered', routes.some(route => route.path === RO
   const name = 'dzfp_20260602_戚盈凯_发票.pdf'
   const payload = Buffer.from('%PDF-1.4\n% remote invoice\n')
   const files = new Map([[`/srv/${name}`, payload]])
-  const localEngine = fakeEngine(files)
-  const localRoutes = makeRoutes({ engine: localEngine, router: {}, forwards, shells, ctx: { get: () => undefined } })
+  const localEngine = mountedEngine(files)
+  const localRoutes = makeRoutes({ engine: localEngine, router: mountedRouter(), forwards, shells, ctx: { get: () => undefined } })
   const route = localRoutes.find(entry => entry.path === ROUTES.download)
   const server = createHttpServer((req, res) => {
     // The handler answers its own failures; a throw here would be the bug.
@@ -588,9 +565,9 @@ check('the upload route is registered', upload !== undefined)
     ['application/json (the JSON guard is not the raw guard)', 'application/json'],
   ]) {
     const files = new Map()
-    const localEngine = fakeEngine(files)
+    const localEngine = mountedEngine(files)
     const localRoutes = makeRoutes({
-      engine: localEngine, router: {}, forwards, shells, ctx: { get: () => undefined },
+      engine: localEngine, router: mountedRouter(), forwards, shells, ctx: { get: () => undefined },
     })
     const localUpload = localRoutes.find(route => route.path === ROUTES.upload)
     const { res, state } = fakeRes()
@@ -611,9 +588,9 @@ check('the upload route is registered', upload !== undefined)
   // The control: the same request WITH the right type succeeds, so the refusals
   // above are caused by the media type and not by a broken fixture.
   const files = new Map()
-  const localEngine = fakeEngine(files)
+  const localEngine = mountedEngine(files)
   const localRoutes = makeRoutes({
-    engine: localEngine, router: {}, forwards, shells, ctx: { get: () => undefined },
+    engine: localEngine, router: mountedRouter(), forwards, shells, ctx: { get: () => undefined },
   })
   const localUpload = localRoutes.find(route => route.path === ROUTES.upload)
   const { res, state } = fakeRes()
@@ -663,9 +640,9 @@ function fakeUploadReq ({ url, host = 'localhost:4074', chunks, method = 'POST',
 // directory created when it does not exist yet.
 {
   const files = new Map()
-  const localEngine = fakeEngine(files)
+  const localEngine = mountedEngine(files)
   const localRoutes = makeRoutes({
-    engine: localEngine, router: {}, forwards, shells, ctx: { get: () => undefined },
+    engine: localEngine, router: mountedRouter(), forwards, shells, ctx: { get: () => undefined },
   })
   const localUpload = localRoutes.find(route => route.path === ROUTES.upload)
   const { res, state } = fakeRes()
@@ -699,9 +676,9 @@ function fakeUploadReq ({ url, host = 'localhost:4074', chunks, method = 'POST',
 // reach the publish step instead of falling through as "nothing to send".
 {
   const files = new Map()
-  const emptyEngine = fakeEngine(files)
+  const emptyEngine = mountedEngine(files)
   const emptyRoutes = makeRoutes({
-    engine: emptyEngine, router: {}, forwards, shells, ctx: { get: () => undefined },
+    engine: emptyEngine, router: mountedRouter(), forwards, shells, ctx: { get: () => undefined },
   })
   const emptyUpload = emptyRoutes.find(route => route.path === ROUTES.upload)
   const { res, state } = fakeRes()
@@ -744,8 +721,8 @@ async function postChunk (route, body, chunks = []) {
 }
 {
   const files = new Map()
-  const chunkEngine = fakeEngine(files)
-  const chunkRoutes = makeRoutes({ engine: chunkEngine, router: {}, forwards, shells, ctx: { get: () => undefined } })
+  const chunkEngine = mountedEngine(files)
+  const chunkRoutes = makeRoutes({ engine: chunkEngine, router: mountedRouter(), forwards, shells, ctx: { get: () => undefined } })
   const route = chunkRoutes.find(entry => entry.path === ROUTES.uploadChunk)
   const dir = '/srv/chunked'
   const name = 'three-chunks.bin'
@@ -827,11 +804,11 @@ async function postChunk (route, body, chunks = []) {
 {
   const server = { requestTimeout: 300_000, setTimeout () {} }
   const gated = makeRoutes({
-    engine: fakeEngine(new Map()),
-    router: {},
+    engine: mountedEngine(new Map()),
+    router: mountedRouter(),
     forwards,
     shells,
-    ctx: { get: (name) => (name === 'webServer' ? { server } : undefined) },
+    ctx: createHost({ services: { webServer: { server } } }).ctx,
   })
   const gatedUpload = gated.find(route => route.path === ROUTES.upload)
   const ask = (name) => `${ROUTES.upload}?alias=a&path=${encodeURIComponent('/srv/app')}&name=${encodeURIComponent(name)}`
@@ -904,8 +881,8 @@ async function postChunk (route, body, chunks = []) {
     const { res, state } = fakeRes()
     res.socket = { server: socketServer }
     const viaSocket = makeRoutes({
-      engine: fakeEngine(new Map()),
-      router: {},
+      engine: mountedEngine(new Map()),
+      router: mountedRouter(),
       forwards,
       shells,
       ctx: { get: () => undefined },
@@ -925,11 +902,11 @@ async function postChunk (route, body, chunks = []) {
     // deliberately absent, turning a working deployment into a failing one.
     const disabled = { requestTimeout: 0, setTimeout () {} }
     const routesFor = makeRoutes({
-      engine: fakeEngine(new Map()),
-      router: {},
+      engine: mountedEngine(new Map()),
+      router: mountedRouter(),
       forwards,
       shells,
-      ctx: { get: (name) => (name === 'webServer' ? { server: disabled } : undefined) },
+      ctx: createHost({ services: { webServer: { server: disabled } } }).ctx,
     }).find(route => route.path === ROUTES.upload)
     await routesFor.handler(fakeUploadReq({ url: ask('x.bin'), chunks: [Buffer.from('x')] }), fakeRes().res)
     check('a host with the deadline disabled keeps it disabled',
@@ -941,8 +918,8 @@ async function postChunk (route, body, chunks = []) {
     // must still serve the upload — the window is an optimisation, not a
     // requirement.
     const headless = makeRoutes({
-      engine: fakeEngine(new Map()),
-      router: {},
+      engine: mountedEngine(new Map()),
+      router: mountedRouter(),
       forwards,
       shells,
       ctx: { get: () => undefined },
@@ -973,9 +950,9 @@ async function postChunk (route, body, chunks = []) {
   // from offset 0, because the second chunk IS the whole answer. So the payload
   // here is deliberately several DISTINCT chunks of unequal length.
   const files = new Map()
-  const localEngine = fakeEngine(files)
+  const localEngine = mountedEngine(files)
   const localRoutes = makeRoutes({
-    engine: localEngine, router: {}, forwards, shells, ctx: { get: () => undefined },
+    engine: localEngine, router: mountedRouter(), forwards, shells, ctx: { get: () => undefined },
   })
   const localUpload = localRoutes.find(route => route.path === ROUTES.upload)
   const { res, state } = fakeRes()
@@ -1002,9 +979,9 @@ async function postChunk (route, body, chunks = []) {
 {
   // A root-level destination must not produce a doubled slash.
   const files = new Map()
-  const localEngine = fakeEngine(files)
+  const localEngine = mountedEngine(files)
   const localRoutes = makeRoutes({
-    engine: localEngine, router: {}, forwards, shells, ctx: { get: () => undefined },
+    engine: localEngine, router: mountedRouter(), forwards, shells, ctx: { get: () => undefined },
   })
   const localUpload = localRoutes.find(route => route.path === ROUTES.upload)
   const { res, state } = fakeRes()
@@ -1012,8 +989,15 @@ async function postChunk (route, body, chunks = []) {
     url: `${ROUTES.upload}?alias=a&path=${encodeURIComponent('/')}&name=top.txt`,
     chunks: [Buffer.from('x')],
   }), res)
-  check('an upload into the remote root joins without a doubled slash',
-    JSON.parse(state.body).remotePath === '/top.txt', state.body)
+  // `/top.txt` sits OUTSIDE the mounted `/srv`, so the fence refuses it —
+  // what this block still pins is that the join produced one slash, which the
+  // refusal quotes back. A doubled slash would read `ssh://a//top.txt`.
+  const rootBody = JSON.parse(state.body)
+  check('an upload into the remote root is refused as outside the mount',
+    state.status === 403, `${state.status} ${state.body}`)
+  check('...and the refusal quotes the joined path, not a doubled slash',
+    String(rootBody.error).includes('ssh://a/top.txt') && !String(rootBody.error).includes('ssh://a//top.txt'),
+    state.body)
 }
 
 // --- the browser's upload answers to the mounted-root fence ----------------
@@ -1027,7 +1011,7 @@ async function postChunk (route, body, chunks = []) {
 {
   const servedDirs = new Set(['/srv', '/srv/app', '/etc', '/tmp', '/tmp/build'])
   const inRoots = new Map()
-  const inRootsEngine = fakeEngine(inRoots, servedDirs)
+  const inRootsEngine = mountedEngine(inRoots, servedDirs)
   const fencedRoutes = makeRoutes({
     engine: inRootsEngine,
     router: { assertEnabled () {}, roots: new Set(['ssh://a/srv/app']) },
@@ -1108,7 +1092,7 @@ async function postChunk (route, body, chunks = []) {
 // unregistered the tool left every route assertion green. These two assertions
 // exist to make that impossible.
 {
-  const { workspaceTools } = await import(pathToFileURL(path.join(pluginRoot, 'lib', 'tools.js')).href)
+  const { workspaceTools } = await import(pathToFileURL(path.join(pluginRoot, 'lib', 'surface', 'tools.js')).href)
   const reverseStub = { list: () => [], open: async () => ({ id: 'rfwd-9' }), close: () => true }
   const withReverse = workspaceTools({ get: () => undefined }, engine, {}, forwards, undefined, reverseStub)
   const names = withReverse.map(tool => tool.name)
@@ -1148,7 +1132,7 @@ async function postChunk (route, body, chunks = []) {
     close: (id) => id === 'rfwd-1',
   }
   const reverseRoutes = makeRoutes({
-    engine, router: {}, forwards: { list: () => [], open: async () => ({}), close: () => false }, reverseForwards, shells, ctx: { get: () => undefined },
+    engine, router: mountedRouter(), forwards: { list: () => [], open: async () => ({}), close: () => false }, reverseForwards, shells, ctx: { get: () => undefined },
   })
   const find = (routePath) => reverseRoutes.find(route => route.path === routePath)
   const postTo = async (routePath, body) => {
@@ -1196,7 +1180,7 @@ async function postChunk (route, body, chunks = []) {
     // Without the manager the route must say so rather than silently report
     // success: an unreachable feature that answers 200 is indistinguishable
     // from a working one until the user checks the remote host.
-    const noReverse = makeRoutes({ engine, router: {}, forwards: { list: () => [], open: async () => ({}), close: () => false }, shells, ctx: { get: () => undefined } })
+    const noReverse = makeRoutes({ engine, router: mountedRouter(), forwards: { list: () => [], open: async () => ({}), close: () => false }, shells, ctx: { get: () => undefined } })
     const route = noReverse.find(candidate => candidate.path === ROUTES.forward)
     const { res, state } = fakeRes()
     await route.handler(fakeReq({ method: 'POST', url: ROUTES.forward, headers: { host: 'localhost:4074', 'content-type': 'application/json' }, body: { alias: 'a', direction: 'reverse', localPort: 9000, remotePort: 0 } }), res)
@@ -1214,11 +1198,11 @@ async function postChunk (route, body, chunks = []) {
 // mapping with no fixed local port, or that let a rebinding page toggle a
 // tunnel, would be a real hole.
 {
-  const { SavedForwardManager } = await import(pathToFileURL(path.join(pluginRoot, 'lib/forward-persist.js')).href)
-  const { ForwardManager } = await import(pathToFileURL(path.join(pluginRoot, 'lib/forward.js')).href)
+  const { SavedForwardManager } = await import(pathToFileURL(path.join(pluginRoot, 'lib/forward/forward.js')).href)
+  const { ForwardManager } = await import(pathToFileURL(path.join(pluginRoot, 'lib/forward/forward.js')).href)
   const { mkdtempSync, rmSync } = await import('node:fs')
   const { tmpdir } = await import('node:os')
-  const { HostConfigStore } = await import(pathToFileURL(path.join(pluginRoot, 'lib/store.js')).href)
+  const { HostConfigStore } = await import(pathToFileURL(path.join(pluginRoot, 'lib/hosts/store.js')).href)
 
   const dir = mkdtempSync(path.join(tmpdir(), 'dsh-routes-forwards-'))
   try {
@@ -1227,7 +1211,7 @@ async function postChunk (route, body, chunks = []) {
     const forwards = new ForwardManager({ engine: { async acquire () { throw new Error('no connection in this test') } } })
     const saved = new SavedForwardManager({ forwards, store })
     const savedRoutes = makeRoutes({
-      engine, router: {}, forwards, savedForwards: saved, shells, ctx: { get: () => undefined },
+      engine, router: mountedRouter(), forwards, savedForwards: saved, shells, ctx: { get: () => undefined },
     })
     const find = (routePath) => savedRoutes.find(route => route.path === routePath)
 
@@ -1242,7 +1226,7 @@ async function postChunk (route, body, chunks = []) {
       const { res, state } = fakeRes()
       const statusRoutes = makeRoutes({
         engine: { ...engine, pool: new Map() },
-        router: { listRoots: () => [], listDisabled: () => [] },
+        router: { roots: new Set(['ssh://a/srv']), listRoots: () => [], listDisabled: () => [], assertEnabled () {} },
         forwards,
         savedForwards: saved,
         shells,
@@ -1267,17 +1251,19 @@ async function postChunk (route, body, chunks = []) {
         forwards,
         savedForwards: saved,
         shells,
-        ctx: {
-          get: (name) => name !== 'workspaceRegistry' ? undefined : {
-            list: () => [
-              { id: 'ws-off', path: 'ssh://box/srv/off', title: 'off', sessionIds: ['s1', 's2'] },
-              { id: 'ws-on', path: 'ssh://box/srv/on', title: 'on', sessionIds: ['s3'] },
-              // A registry entry with no membership array must not crash the
-              // route: older hosts may omit it entirely.
-              { id: 'ws-bare', path: 'ssh://box/srv/bare', title: 'bare' },
-            ],
+        ctx: createHost({
+          services: {
+            workspaceRegistry: {
+              list: () => [
+                { id: 'ws-off', path: 'ssh://box/srv/off', title: 'off', sessionIds: ['s1', 's2'] },
+                { id: 'ws-on', path: 'ssh://box/srv/on', title: 'on', sessionIds: ['s3'] },
+                // A registry entry with no membership array must not crash the
+                // route: older hosts may omit it entirely.
+                { id: 'ws-bare', path: 'ssh://box/srv/bare', title: 'bare' },
+              ],
+            },
           },
-        },
+        }).ctx,
       })
       await statusRoutes.find(route => route.path === ROUTES.status).handler(
         fakeReq({ url: ROUTES.status, headers: { host: 'localhost:4074' } }), res)
@@ -1385,15 +1371,18 @@ async function postChunk (route, body, chunks = []) {
 {
   const { mkdtempSync, rmSync } = await import('node:fs')
   const { tmpdir } = await import('node:os')
-  const { HostConfigStore } = await import(pathToFileURL(path.join(pluginRoot, 'lib/store.js')).href)
+  const { HostConfigStore } = await import(pathToFileURL(path.join(pluginRoot, 'lib/hosts/store.js')).href)
 
   const dir = mkdtempSync(path.join(tmpdir(), 'dsh-routes-detach-'))
   try {
     const store = new HostConfigStore(path.join(dir, 'dsh-ssh.json'))
-    const calls = { disabled: [], enabled: [], archived: [], unarchived: [], deleted: [] }
+    const calls = { disabled: [], enabled: [], archived: [], unarchived: [], deleted: [], created: 0 }
     const record = { id: 'ws-1', path: 'ssh://alpha/home/dev/proj', title: 'proj', sessionIds: ['s1', 's2'] }
+    // Mutable on purpose: the "enable must not create a workspace" case below
+    // needs a registry that no longer knows the path.
+    const records = [record]
     const registry = {
-      list: () => [record],
+      list: () => records.slice(),
       async archiveSession (id) {
         calls.archived.push(id)
         // A session with running work is refused by the registry; the route
@@ -1402,7 +1391,7 @@ async function postChunk (route, body, chunks = []) {
       },
       async unarchiveSession (id) { calls.unarchived.push(id) },
       async delete (id) { calls.deleted.push(id) },
-      async createCanonical () { return record },
+      async createCanonical () { calls.created += 1; return record },
     }
     const fakeRouter = {
       listRoots: () => [],
@@ -1422,7 +1411,7 @@ async function postChunk (route, body, chunks = []) {
     }
     const detachRoutes = makeRoutes({
       engine: routeEngine, router: fakeRouter, forwards: { list: () => [], open: async () => ({}), close: () => false },
-      ctx: { get: (name) => (name === 'workspaceRegistry' ? registry : undefined) },
+      ctx: createHost({ services: { workspaceRegistry: registry } }).ctx,
     })
     const findDetach = (routePath) => detachRoutes.find(route => route.path === routePath)
 
@@ -1555,6 +1544,28 @@ async function postChunk (route, body, chunks = []) {
       check('enable reports the workspace as registered', body.registered === true, state.body)
     }
 
+    // Enabling must NOT create a workspace record. The row is created by an
+    // explicit mount (or by a session running work there), never as a side
+    // effect of pressing "enable" on a detached path: after the user deletes
+    // the workspace and its sessions, one more enable used to bring a workspace
+    // back that nobody asked for.
+    {
+      records.length = 0
+      const { res, state } = fakeRes()
+      await findDetach(ROUTES.enable).handler(fakeReq({
+        method: 'POST',
+        headers: { host: 'localhost:4074', 'content-type': 'application/json' },
+        body: { workspacePath: record.path },
+      }), res)
+      const body = JSON.parse(state.body)
+      check('enable serves a path the registry forgot', body.ok === true, state.body)
+      check('enable creates no workspace record', calls.created === 0, String(calls.created))
+      check('...and reports the workspace as unregistered', body.registered === false, state.body)
+      check('...and unarchives nothing, since there is no record to restore into',
+        body.unarchived.length === 0, state.body)
+      records.push(record)
+    }
+
     // A non-remote path is refused outright on enable.
     {
       const { res, state } = fakeRes()
@@ -1590,8 +1601,8 @@ async function postChunk (route, body, chunks = []) {
 {
   const { mkdtempSync, rmSync } = await import('node:fs')
   const { tmpdir } = await import('node:os')
-  const { HostConfigStore } = await import(pathToFileURL(path.join(pluginRoot, 'lib/store.js')).href)
-  const { ForwardManager } = await import(pathToFileURL(path.join(pluginRoot, 'lib/forward.js')).href)
+  const { HostConfigStore } = await import(pathToFileURL(path.join(pluginRoot, 'lib/hosts/store.js')).href)
+  const { ForwardManager } = await import(pathToFileURL(path.join(pluginRoot, 'lib/forward/forward.js')).href)
 
   const dir = mkdtempSync(path.join(tmpdir(), 'dsh-routes-probe-'))
   try {
@@ -1728,7 +1739,7 @@ async function postChunk (route, body, chunks = []) {
     // shutdown, so the row has to end up exactly where the row's own close
     // button leaves it.
     {
-      const { SavedForwardManager } = await import(pathToFileURL(path.join(pluginRoot, 'lib/forward-persist.js')).href)
+      const { SavedForwardManager } = await import(pathToFileURL(path.join(pluginRoot, 'lib/forward/forward.js')).href)
       pool.clear()
       const record = makeRecord()
       pool.set('alpha', record)
@@ -1807,7 +1818,7 @@ async function postChunk (route, body, chunks = []) {
 {
   const doubles = () => ({
     engine: { pool: new Map(), store: { rows: () => [] } },
-    router: { listRoots: () => [], listDisabled: () => [] },
+    router: { roots: new Set(['ssh://a/srv']), listRoots: () => [], listDisabled: () => [], assertEnabled () {} },
     forwards: { list: () => [] },
     shells: { list: () => [] },
     ctx: { get: () => undefined },
@@ -1816,7 +1827,7 @@ async function postChunk (route, body, chunks = []) {
   // The engine behind the streaming routes must be able to serve a file, so
   // the download assertions prove the fence PASSES and the bytes flow — not
   // merely that the answer is not 403.
-  const lanEngine = Object.assign(fakeEngine(new Map([
+  const lanEngine = Object.assign(mountedEngine(new Map([
     ['/srv/report.txt', Buffer.from('hello from the remote host')],
   ])), { pool: new Map() })
   const lanRoutes = makeRoutes({
@@ -1958,122 +1969,6 @@ async function postChunk (route, body, chunks = []) {
   }
 }
 
-// --- config imports persist aliases and continue to use the live SSH config ---
-{
-  const { mkdtempSync, rmSync, writeFileSync } = await import('node:fs')
-  const { HostConfigStore } = await import('../lib/store.js')
-  const { HostStore } = await import('../lib/hosts.js')
-  const { SecretCodec } = await import('../lib/secrets.js')
-  const dir = mkdtempSync(path.join(os.tmpdir(), 'dsh-routes-import-'))
-  try {
-    const configPath = path.join(dir, 'config')
-    const storePath = path.join(dir, 'dsh-ssh.json')
-    const keyPath = path.join(dir, 'identity')
-    const config = [
-      'Host imported', '  HostName old.example.test', '  Password example-secret', '  ProxyJump ops@bastion:2222',
-      'Host keyed', '  HostName keyed.example.test', `  IdentityFile ${keyPath}`,
-      'Host agent', '  HostName agent.example.test', '  IdentityAgent ~/.ssh/custom-agent.sock',
-      'Host inherited', '  HostName inherited.example.test',
-      'Host inherit*', '  IdentityFile "~/.ssh/team key" # Shared identity',
-      'Host nofile', '  HostName nofile.example.test', '  IdentityFile none',
-      'Host blocked', '  ProxyCommand false',
-    ].join('\n')
-    writeFileSync(configPath, config)
-    const store = new HostStore(configPath, new HostConfigStore(storePath, new SecretCodec({ path: path.join(dir, 'dsh-ssh.key') })))
-    const connected = []
-    const forgotten = []
-    const importRoutes = makeRoutes({
-      engine: {
-        store,
-        async acquire (alias) { connected.push(store.resolve(alias).host) },
-        forget (alias) { forgotten.push(alias) },
-      },
-      ctx: { get: () => undefined },
-    })
-    const call = async (routePath, body) => {
-      const { res, state } = fakeRes()
-      await importRoutes.find(route => route.path === routePath).handler(fakeReq({
-        url: routePath, method: body === undefined ? 'GET' : 'POST', body,
-        headers: { host: 'localhost:4074', 'content-type': 'application/json' },
-      }), res)
-      return { status: state.status, data: JSON.parse(state.body) }
-    }
-    const list = () => call(ROUTES.hosts)
-    const change = (alias, imported) => call(ROUTES.hostImport, { alias, imported })
-
-    const before = await list()
-    check('an SSH config host is discoverable before import with no secret in the response',
-      before.data.hosts.some(row => row.alias === 'imported' && row.source === 'ssh-config') &&
-      before.data.importedAliases.length === 0 && !JSON.stringify(before.data).includes('example-secret'))
-    check('the browser host listing includes the identity file path without exposing it in ordinary discovery',
-      before.data.hosts.find(row => row.alias === 'keyed')?.keyPath === keyPath &&
-      !Object.hasOwn(store.rows().find(row => row.alias === 'keyed'), 'keyPath'))
-    check('the imported host editor receives the configured agent endpoint',
-      before.data.hosts.find(row => row.alias === 'agent')?.agentPath === path.join(os.homedir(), '.ssh/custom-agent.sock'))
-    const identityOf = alias => before.data.hosts.find(row => row.alias === alias)?.identityFile
-    check('the browser lists the configured, inherited and default identity files while offline',
-      identityOf('keyed') === keyPath &&
-      identityOf('inherited') === '~/.ssh/team key' &&
-      identityOf('imported') === '~/.ssh/id_rsa' &&
-      identityOf('nofile') === null)
-    check('the displayed identity file leaves the existing authentication and ordinary discovery unchanged',
-      store.resolve('inherited').auth.kind === 'agent' &&
-      !Object.hasOwn(store.rows().find(row => row.alias === 'inherited'), 'identityFile'))
-    check('import rejects an unsupported or nonexistent host',
-      (await change('blocked', true)).status === 409 && (await change('unknown', true)).status === 409)
-    check('import membership is explicit', (await change('imported')).status === 400)
-    check('import succeeds and repeated requests are idempotent',
-      (await change('imported', true)).status === 200 && (await change('imported', true)).status === 200)
-    const saved = JSON.parse(readFileSync(storePath, 'utf8'))
-    // Adding a host from SSH config is the same request as adding one by
-    // hand, so the membership write also switched it on (one document write)
-    // and the route dialed it right away.
-    check('import saves the alias and its switched-on intent, and leaves SSH config intact',
-      saved.sshConfigImports.join() === 'imported' && saved.autoConnect.join() === 'imported' &&
-      saved.hosts.length === 0 && saved.secrets === undefined &&
-      readFileSync(configPath, 'utf8') === config)
-    check('membership survives a fresh store read and is returned to the client',
-      new HostConfigStore(storePath).sshConfigImports().join() === 'imported' &&
-      (await list()).data.importedAliases.join() === 'imported')
-    const updatedConfig = config.replace('old.example.test', 'new.example.test')
-    writeFileSync(configPath, updatedConfig)
-    check('the connect action works without background retries and uses the updated SSH config',
-      (await call(ROUTES.hostReconnect, { alias: 'imported' })).data.ok === true &&
-      connected.at(-1) === 'new.example.test')
-    const edit = {
-      originalAlias: 'imported', fromSshConfig: true, alias: 'imported',
-      host: 'edited.example.test', user: 'deploy', port: 2223, auth: { kind: 'password' },
-    }
-    check('only an already added SSH config alias may be edited through DSH',
-      (await call(ROUTES.hostSave, { ...edit, alias: 'keyed', originalAlias: 'keyed', auth: { kind: 'agent' } })).status === 409)
-    check('an invalid edit leaves the imported reference intact',
-      (await call(ROUTES.hostSave, { ...edit, host: '' })).status === 400 &&
-      store.entry('imported') === undefined && store.entryStore.sshConfigImports().join() === 'imported')
-    await change('keyed', true)
-    check('saving the edit preserves the alias and invalidates its old connection',
-      (await call(ROUTES.hostSave, edit)).data.created === false && forgotten.join() === 'imported')
-    const edited = store.resolve('imported')
-    const editedRow = (await list()).data.hosts.find(row => row.alias === 'imported')
-    check('saved changes appear in the host list and apply to the next connection',
-      editedRow?.source === 'store' && editedRow.host === 'edited.example.test' &&
-      edited.host === 'edited.example.test' && edited.user === 'deploy' && edited.port === 2223)
-    check('an untouched password and the jump chain carry over without exposing the password',
-      edited.auth.password === 'example-secret' && edited.jump.hops[0]?.user === 'ops' &&
-      edited.jump.hops[0]?.port === 2222 && !readFileSync(storePath, 'utf8').includes('example-secret') &&
-      !JSON.stringify(editedRow).includes('example-secret'))
-    check('saving replaces only the affected import and leaves SSH config intact',
-      store.entryStore.sshConfigImports().join() === 'keyed' && readFileSync(configPath, 'utf8') === updatedConfig &&
-      (await call(ROUTES.hostSave, edit)).status === 409)
-    writeFileSync(configPath, '')
-    check('a stale import is listed by alias and can still be removed',
-      (await list()).data.importedAliases.join() === 'keyed' &&
-      (await change('keyed', false)).status === 200 &&
-      (await list()).data.importedAliases.length === 0 && readFileSync(configPath, 'utf8') === '')
-  } finally {
-    rmSync(dir, { recursive: true, force: true })
-  }
-}
-
 // --- the error contract: a failure is a status, not a 200 with ok:false ---
 //
 // The route family used to answer almost every business failure with
@@ -2085,7 +1980,7 @@ async function postChunk (route, body, chunks = []) {
 {
   const { mkdtempSync, rmSync } = await import('node:fs')
   const { tmpdir } = await import('node:os')
-  const { HostConfigStore } = await import(pathToFileURL(path.join(pluginRoot, 'lib/store.js')).href)
+  const { HostConfigStore } = await import(pathToFileURL(path.join(pluginRoot, 'lib/hosts/store.js')).href)
 
   const dir = mkdtempSync(path.join(tmpdir(), 'dsh-routes-contract-'))
   try {
@@ -2099,12 +1994,17 @@ async function postChunk (route, body, chunks = []) {
       async acquire () { throw Object.assign(new Error('host unreachable'), { code: 'EHOSTUNREACH' }) },
       async withSftp () { throw Object.assign(new Error('no such file'), { code: 'FS_NOT_FOUND' }) },
     }
+    // One owned session, so a local path can be fenced the way the browser
+    // fences it: the transfer route resolves the destination first, and only a
+    // path inside this root reaches the remote read that answers 404.
+    const session = { id: 's-contract', header: { cwd: dir } }
+    const sessions = { get: (id) => (id === session.id ? session : undefined), list: () => [session] }
     const contractRoutes = makeRoutes({
       engine: contractEngine,
       router: { assertEnabled () {}, roots: new Set(['ssh://a/srv']) },
       forwards: { list: () => [], open: async () => { throw new Error('cannot bind') }, close: () => false },
       shells,
-      ctx: { get: () => undefined },
+      ctx: { get: (name) => (name === 'sessions' ? sessions : undefined) },
     })
     const findRoute = (routePath) => contractRoutes.find(route => route.path === routePath)
 
@@ -2167,6 +2067,186 @@ async function postChunk (route, body, chunks = []) {
         JSON.stringify(rows.find(row => row.alias === 'alpha')?.tags))
     }
 
+    // Explicit store entries remain editable even if OpenSSH defines the alias.
+    {
+      const realAliases = contractEngine.store.sshConfigAliases
+      contractEngine.store.sshConfigAliases = () => ['alpha', 'reserved']
+      try {
+        const { res, state } = fakeRes()
+        await findRoute(ROUTES.hostSave).handler(fakeReq({
+          method: 'POST',
+          headers: { host: 'localhost:4074', 'content-type': 'application/json' },
+          body: { alias: 'reserved', host: '10.0.0.77', user: 'dev', auth: { kind: 'agent' } },
+        }), res)
+        check('a new record cannot shadow config without an import', state.status === 409, state.body)
+        check('creating a host also records intent', store.autoConnectHosts().join() === 'alpha,gamma')
+        const { res: editRes, state: editState } = fakeRes()
+        await findRoute(ROUTES.hostSave).handler(fakeReq({
+          method: 'POST',
+          headers: { host: 'localhost:4074', 'content-type': 'application/json' },
+          body: { originalAlias: 'alpha', alias: 'alpha', host: '10.0.0.77', user: 'dev', auth: { kind: 'agent' } },
+        }), editRes)
+        check('editing an existing record does not edit OpenSSH', editState.status === 200 && store.find('alpha').host === '10.0.0.77', editState.body)
+        check('same-alias edits preserve connection intent', store.autoConnectHosts().includes('alpha'))
+        const { res: renameRes, state: renameState } = fakeRes()
+        await findRoute(ROUTES.hostSave).handler(fakeReq({
+          method: 'POST',
+          headers: { host: 'localhost:4074', 'content-type': 'application/json' },
+          body: { originalAlias: 'alpha', alias: 'alpha-store', host: '10.0.0.77', user: 'dev', auth: { kind: 'agent' } },
+        }), renameRes)
+        check('renaming the record to a free alias is allowed',
+          renameState.status === 200, `${renameState.status} ${renameState.body}`)
+        check('...and the record moved rather than forking',
+          contractEngine.store.entryStore.load().some(row => row.alias === 'alpha-store') &&
+          !contractEngine.store.entryStore.load().some(row => row.alias === 'alpha'),
+          JSON.stringify(contractEngine.store.entryStore.load().map(row => row.alias)))
+      } finally {
+        contractEngine.store.sshConfigAliases = realAliases
+        check('renaming moves connection intent', store.autoConnectHosts().join() === 'alpha-store,gamma')
+        store.setAutoConnect('alpha-store', false)
+        store.setAutoConnect('gamma', false)
+      }
+    }
+
+    // Only an explicit import exposes a config alias in ordinary panel reads.
+    {
+      const { HostStore } = await import('../lib/hosts/hosts.js')
+      const { writeFileSync, readFileSync } = await import('node:fs')
+      const config = path.join(dir, 'config')
+      const text = 'Host imported\n  HostName example.test\n  ProxyJump jump\n  IdentityFile ~/.ssh/sample\n'
+      writeFileSync(config, text)
+      const previous = contractEngine.store
+      contractEngine.store = new HostStore(config, store)
+      const request = async (url, body) => {
+        const { res, state } = fakeRes()
+        await findRoute(url.split('?')[0]).handler(fakeReq({
+          method: body ? 'POST' : 'GET', url, body,
+          headers: { host: 'localhost:4074', 'content-type': 'application/json' },
+        }), res)
+        return { status: state.status, ...JSON.parse(state.body) }
+      }
+      const shown = async () => (await request(ROUTES.hosts)).hosts.some(row => row.alias === 'imported')
+      check('unselected config aliases stay hidden', !await shown())
+      const candidates = await request(`${ROUTES.hosts}?includeConfig=1`)
+      check('explicit import lists identity paths', candidates.hosts.find(row => row.alias === 'imported')?.identityFile === '~/.ssh/sample')
+      const select = imported => request(ROUTES.hostImport, { alias: 'imported', imported })
+      check('import adds the alias and starts connection intent', (await select(true)).autoConnect && await shown())
+      check('unimport drops membership and intent', (await select(false)).ok && !await shown() && !store.autoConnectHosts().includes('imported'))
+      const edit = { alias: 'imported', originalAlias: 'imported', fromSshConfig: true, host: 'other.test', user: 'dev', auth: { kind: 'agent' } }
+      check('a stale import cannot be converted', (await request(ROUTES.hostSave, edit)).status === 409)
+      await select(true)
+      check('editing a selected import converts it to a store entry', (await request(ROUTES.hostSave, edit)).ok && store.sshConfigImports().length === 0 && store.find('imported').proxyJump.join() === 'jump')
+      check('deleting the local override keeps config intact and hidden', (await request(ROUTES.hostDelete, { alias: 'imported' })).ok && !await shown() && readFileSync(config, 'utf8') === text)
+      check('deleting a config-only record is refused', (await request(ROUTES.hostDelete, { alias: 'imported' })).status === 409)
+      contractEngine.store = previous
+    }
+
+    // The 「开机自动连接」 box is a MARKER: the intent route writes the flag and
+    // nothing else — no dial, no teardown. The old wiring reused
+    // /hosts/reconnect and /hosts/disconnect, so ticking the box connected the
+    // host and unticking it dropped the connection the user was working in.
+    {
+      const intentRoute = findRoute(ROUTES.hostIntent)
+      check('the intent route exists', intentRoute !== undefined)
+      const mark = async (body) => {
+        const { res, state } = fakeRes()
+        await intentRoute.handler(fakeReq({
+          method: 'POST',
+          headers: { host: 'localhost:4074', 'content-type': 'application/json' },
+          body,
+        }), res)
+        return { status: state.status, body: JSON.parse(state.body) }
+      }
+
+      const on = await mark({ alias: 'alpha-store', enabled: true })
+      check('marking a host answers 200 and echoes the intent',
+        on.status === 200 && on.body.ok === true && on.body.enabled === true, `${on.status} ${JSON.stringify(on.body)}`)
+      check('...and the intent is persisted',
+        JSON.stringify(contractEngine.store.entryStore.autoConnectHosts()) === '["alpha-store"]',
+        JSON.stringify(contractEngine.store.entryStore.autoConnectHosts()))
+      check('...without opening a connection (no dial, no pool record)',
+        contractEngine.pool.size === 0, String(contractEngine.pool.size))
+
+      const off = await mark({ alias: 'alpha-store', enabled: false })
+      check('clearing the mark answers 200 and clears the intent',
+        off.status === 200 && JSON.stringify(contractEngine.store.entryStore.autoConnectHosts()) === '[]',
+        `${off.status} ${JSON.stringify(contractEngine.store.entryStore.autoConnectHosts())}`)
+
+      // An intent for an alias nothing defines would be dialed on every start
+      // and fail there; the route refuses it instead of writing a trap.
+      const unknown = await mark({ alias: 'nobody', enabled: true })
+      check('marking an unknown host answers 404', unknown.status === 404, `${unknown.status} ${JSON.stringify(unknown.body)}`)
+      check('...and nothing was written',
+        JSON.stringify(contractEngine.store.entryStore.autoConnectHosts()) === '[]',
+        JSON.stringify(contractEngine.store.entryStore.autoConnectHosts()))
+
+      const empty = await mark({ alias: '   ', enabled: true })
+      check('a blank alias answers 400', empty.status === 400, `${empty.status} ${JSON.stringify(empty.body)}`)
+    }
+
+    // The host form's 「测试」 posts the UNSAVED form: it must answer about what
+    // is on screen, and nothing may be written. A probe that saved first would
+    // make "test" a destructive verb, so the route hands the form straight to
+    // the descriptor builder and never touches the store.
+    {
+      const seen = []
+      const probeEngine = {
+        ...contractEngine,
+        store: {
+          ...contractEngine.store,
+          descriptorForForm: (form) => {
+            seen.push(form)
+            return { alias: form.alias === '' ? '(unsaved host)' : form.alias, host: form.host, port: form.port, user: form.user, auth: form.auth }
+          },
+        },
+        probeDescriptor: async () => ({ durationMs: 12 }),
+      }
+      const probeRoutes = makeRoutes({
+        engine: probeEngine,
+        router: { assertEnabled () {}, roots: new Set(['ssh://a/srv']) },
+        forwards: { list: () => [], open: async () => { throw new Error('cannot bind') }, close: () => false },
+        shells,
+        ctx: { get: () => undefined },
+      })
+      const probeRoute = probeRoutes.find(route => route.path === ROUTES.test)
+      const form = { alias: '', host: '10.0.0.9', port: 2222, user: 'dev', auth: { kind: 'agent' } }
+      const { res, state } = fakeRes()
+      await probeRoute.handler(fakeReq({
+        method: 'POST',
+        headers: { host: 'localhost:4074', 'content-type': 'application/json' },
+        body: { form },
+      }), res)
+      const body = JSON.parse(state.body)
+      check('testing an unsaved form answers 200 with ok', state.status === 200 && body.ok === true, `${state.status} ${state.body}`)
+      check('...and reports the handshake time', body.durationMs === 12, state.body)
+      check('...and says the connection was released, not kept', body.released === true, state.body)
+      check('...and the descriptor came from the FORM, not from an alias', seen.length === 1 && seen[0].host === '10.0.0.9',
+        JSON.stringify(seen))
+
+      const failing = {
+        ...probeEngine,
+        probeDescriptor: async () => { throw new Error('All configured authentication methods failed') },
+      }
+      const failingRoutes = makeRoutes({
+        engine: failing,
+        router: { assertEnabled () {}, roots: new Set(['ssh://a/srv']) },
+        forwards: { list: () => [], open: async () => { throw new Error('cannot bind') }, close: () => false },
+        shells,
+        ctx: { get: () => undefined },
+      })
+      const { res: failRes, state: failState } = fakeRes()
+      await failingRoutes.find(route => route.path === ROUTES.test).handler(fakeReq({
+        method: 'POST',
+        headers: { host: 'localhost:4074', 'content-type': 'application/json' },
+        body: { form },
+      }), failRes)
+      const failBody = JSON.parse(failState.body)
+      check('a form that cannot be dialed answers ok:false, not an error status',
+        failState.status === 200 && failBody.ok === false, `${failState.status} ${failState.body}`)
+      check('...with the transport\'s own message',
+        /All configured authentication/u.test(failBody.error ?? ''), failState.body)
+    }
+
     // A transport failure is not the caller's fault: 502.
     {
       const { res, state } = fakeRes()
@@ -2186,7 +2266,7 @@ async function postChunk (route, body, chunks = []) {
       await findRoute(ROUTES.transfer).handler(fakeReq({
         method: 'POST',
         headers: { host: 'localhost:4074', 'content-type': 'application/json' },
-        body: { alias: 'alpha', direction: 'download', localPath: '/tmp/x', remotePath: '/srv/x' },
+        body: { alias: 'alpha', direction: 'download', sessionId: 's-contract', localPath: path.join(dir, 'out.bin'), remotePath: '/srv/x' },
       }), res)
       check('a missing remote file in a transfer answers 404, not 200',
         state.status === 404, `${state.status} ${state.body}`)
@@ -2246,7 +2326,7 @@ async function postChunk (route, body, chunks = []) {
   const listingEngine = makeListingEngine(big)
   const listingRoutes = makeRoutes({
     engine: listingEngine,
-    router: {},
+    router: mountedRouter(),
     forwards: { list: () => [], open: async () => ({}), close: () => false },
     shells,
     ctx: { get: () => undefined },
@@ -2364,7 +2444,7 @@ async function postChunk (route, body, chunks = []) {
       }
       const routes = makeRoutes({
         engine: listingEngine,
-        router: {},
+        router: mountedRouter(),
         forwards: { list: () => [], open: async () => ({}), close: () => false },
         shells,
         ctx: { get: () => undefined },
@@ -2407,6 +2487,40 @@ async function postChunk (route, body, chunks = []) {
       check('the cap is applied remotely and truncation is announced',
         body.entries.length === 2 && body.total === 3508 && body.truncated === true,
         JSON.stringify({ entries: body.entries.length, total: body.total, truncated: body.truncated }))
+    }
+
+    {
+      // A folded chain arrives as ONE row whose name carries the slashes. The
+      // picker joins it with the directory it is browsing, so the row has to
+      // stay a single entry rather than being split into three.
+      const { body, calls } = await runListing(
+        '&path=%2Fhome%2Fdev%2Fproject&dirs=1',
+        { exitCode: 0, stdout: 'src/app\n', stderr: meta(1, 1, '/home/dev/project') },
+      )
+      check('a folded chain is one row, not one row per level',
+        body.entries.length === 1 && body.entries[0].name === 'src/app' && body.entries[0].type === 'directory',
+        JSON.stringify(body.entries))
+      check('...and the listing still names the directory the caller asked for',
+        body.path === '/home/dev/project', body.path)
+      // The fold has to happen on the remote side of the ONE round trip: doing
+      // it with one listing per level would cost what it saves.
+      const script = calls.exec[0].command
+      check('the fold runs inside that single command',
+        script.includes('-mindepth 1 -maxdepth 1 -type d') && script.includes('prefix=') &&
+          script.includes('depth=$((depth + 1))'),
+        script.slice(0, 200))
+      check('...bounded, so a pathological chain cannot spin', script.includes('[ "$depth" -lt 16 ]'))
+      check('...stopping the first time a level offers a choice',
+        script.includes('wc -l)" -eq 1 ] || break'), script.slice(0, 300))
+      check('...and emitting the chain as the row, with no trailing slash',
+        script.includes('printf \'%s/\\n\' "${prefix%/}"'), script.slice(0, 300))
+      // `find -type d` uses lstat, so a symlinked directory is never folded.
+      // That is not cosmetic: a link can leave the directory being browsed, and
+      // one pointing at its own parent would fold for ever.
+      check('...and only real directories fold, so a symlink cannot walk out',
+        script.includes('-type d') && !/find "\$dir"[^\n]*-type l/u.test(script))
+      check('...with the marker echoing the root, not the end of the chain',
+        script.includes('root="$dir"') && script.includes('export LS_DIR="$root"'))
     }
 
     {
@@ -2454,60 +2568,19 @@ async function postChunk (route, body, chunks = []) {
         calls.sftp === 1, `sftp=${calls.sftp}`)
     }
 
-    // `all=1` is the pickers' listing: directories AND files, directories
-    // first, still one exec, and the cap still protects the directories.
+    // There is one listing, and it lists DIRECTORIES. A file row was tried and
+    // taken back out: this picker can only enter a directory, so a file row is
+    // a control-shaped thing that does nothing. `all` is gone with it — an
+    // unknown flag must not be silently ignored, or a stale client would get a
+    // directory-only list while believing it asked for everything.
     {
-      const allMeta = (total, dirs, writable, path) => `__dsh_ssh_ws_all__ ${total} ${dirs} ${writable} ${path}\n`
-      const { body, calls } = await runListing(
-        '&path=%2Fhome%2Fdev%2Fproject&all=1&limit=4',
-        { exitCode: 0, stdout: 'src\ndocs\nREADME.md\npackage.json\n', stderr: allMeta(4, 2, 1, '/home/dev/project') },
-      )
-      check('an all=1 listing is also one exec and no SFTP',
-        calls.exec.length === 1 && calls.sftp === 0, `exec=${calls.exec.length} sftp=${calls.sftp}`)
-      check('...the command lists the whole directory, not just subdirectories',
-        calls.exec[0].command.includes("dir='/home/dev/project'") && calls.exec[0].command.includes('__dsh_ssh_ws_all__') &&
-          !calls.exec[0].command.includes('__dsh_ssh_ws_dirs__'),
-        calls.exec[0].command.slice(0, 140))
-      check('...and the response types the names positionally',
-        body.entries.map(entry => `${entry.name}:${entry.type}`).join() === 'src:directory,docs:directory,README.md:file,package.json:file',
-        JSON.stringify(body.entries))
-      check('...with the total and writability the remote reported',
-        body.total === 4 && body.truncated === false && body.writable === true,
-        JSON.stringify({ total: body.total, truncated: body.truncated, writable: body.writable }))
-    }
-
-    {
-      const allMeta = (total, dirs, writable, path) => `__dsh_ssh_ws_all__ ${total} ${dirs} ${writable} ${path}\n`
       const { body } = await runListing(
-        '&path=%2Ftmp&all=1&limit=2',
-        { exitCode: 0, stdout: 'a\nb\n', stderr: allMeta(500, 40, 1, '/tmp') },
+        '&path=%2Fhome%2Fdev%2Fproject&dirs=1&limit=4',
+        { exitCode: 0, stdout: 'src\ndocs\n', stderr: meta(2, 1, '/home/dev/project') },
       )
-      check('the all=1 cap still spends on directories first',
-        body.entries.map(entry => entry.type).join() === 'directory,directory' &&
-          body.total === 500 && body.truncated === true,
-        JSON.stringify({ entries: body.entries, total: body.total, truncated: body.truncated }))
-    }
-
-    {
-      const { body, calls } = await runListing(
-        '&path=%2Fhome%2Fdev%2Fproject&all=1',
-        { exitCode: 127, stdout: '', stderr: 'sh: awk: not found\n' },
-        [{ name: 'from-sftp', type: 'file' }],
-      )
-      check('a failed all=1 fast path falls back to SFTP with files intact',
-        calls.sftp === 1 && body.entries.length === 1 && body.entries[0].name === 'from-sftp',
+      check('every row a dirs=1 listing returns is a directory',
+        body.entries.length === 2 && body.entries.every(entry => entry.type === 'directory'),
         JSON.stringify(body.entries))
-    }
-
-    {
-      const { state } = await runListing('&path=%2Fx&all=2', { exitCode: 0, stdout: '', stderr: '' })
-      check('all=2 is refused rather than read as true', state.status === 400, String(state.status))
-    }
-
-    {
-      const { state } = await runListing('&path=%2Fx&dirs=1&all=1', { exitCode: 0, stdout: '', stderr: '' })
-      check('dirs=1 and all=1 together are refused, not silently prioritised',
-        state.status === 400, String(state.status))
     }
   }
 
@@ -2517,7 +2590,7 @@ async function postChunk (route, body, chunks = []) {
     const small = makeListingEngine([{ name: 'a.txt', type: 'file' }, { name: 'd', type: 'directory' }])
     const smallRoutes = makeRoutes({
       engine: small,
-      router: {},
+      router: mountedRouter(),
       forwards: { list: () => [], open: async () => ({}), close: () => false },
       shells,
       ctx: { get: () => undefined },
@@ -2530,6 +2603,67 @@ async function postChunk (route, body, chunks = []) {
     check('an untruncated listing still reports its total', body.total === 2, String(body.total))
     check('an untruncated listing is returned whole', body.entries.length === 2, String(body.entries.length))
   }
+}
+
+// ---------------------------------------------------------------------------
+// Every route answers with a fully composed plugin.
+//
+// This is the regression test for a bug the rest of this file could not see:
+// `/status` called `schemeRules()`, which was listed in the composition
+// point's imports and not imported by the module the handler had moved into.
+// Every other check here drives routes whose deps are undefined or absent, so
+// the branch that called it never ran, and 276 green assertions coexisted with
+// a route that threw `ReferenceError` on every real request — the Host turns
+// that into a bare 400, which is what a user sees as "the panel reads nothing".
+//
+// The fix is the shape of this check: give EVERY route a fully populated deps
+// object and call it. A missing import cannot hide behind an undefined
+// dependency, because there are no undefined dependencies.
+{
+  const full = makeRoutes({
+    engine: Object.assign(mountedEngine(new Map(), new Set()), {
+      store: { listing: () => ({ rows: [], skipped: [] }), rows: () => [] },
+      pool: new Map(),
+      generations: new Map(),
+      generationOf: () => ({ generation: 0 }),
+      describeGeneration: () => '',
+    }),
+    router: {
+      listRoots: () => [],
+      listDisabled: () => [],
+      roots: [],
+      readdir: async () => [],
+      lstat: async () => ({ isDirectory: () => true, isFile: () => false }),
+    },
+    forwards: { list: () => [], open: async () => ({}), close: () => false },
+    reverseForwards: { list: () => [], open: async () => ({}), close: () => false },
+    savedForwards: { list: () => [], settings: () => ({ autoStart: false }) },
+    passthroughSettings: { settings: () => ({ enabled: true, scheme: 'local' }), warning: () => null },
+    shells: { list: () => [], run: async () => ({}), close: () => 0 },
+    remoteSkills: { describe: () => ({ hosts: [] }) },
+    ctx: { get: () => undefined },
+  })
+
+  const expected = Object.keys(ROUTES).length
+  check('every route is registered with a handler',
+    full.length === expected && full.every(route => typeof route.handler === 'function'),
+    `${full.length} route(s), expected ${expected}`)
+
+  // A GET with no parameters is the cheapest request every route can be given.
+  // Routes that need a parameter answer 400; what must NOT happen is a throw,
+  // because the Host converts a throw into an empty 400 and the user is told
+  // nothing at all.
+  const threw = []
+  for (const route of full) {
+    const { res } = fakeRes()
+    try {
+      await route.handler(fakeReq({ url: route.path, headers: { host: 'localhost:4074' } }), res)
+    } catch (error) {
+      threw.push(`${route.path} -> ${error.message}`)
+    }
+  }
+  check('no route throws when every dependency is composed', threw.length === 0,
+    threw.join(' | '))
 }
 
 console.log(`\n=== ${passed} passed, ${failures} failed ===`)

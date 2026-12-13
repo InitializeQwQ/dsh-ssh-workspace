@@ -36,7 +36,7 @@ const directorySchema = z$1.string().min(1).refine(isAbsolute).nullable()
 ### 缺陷
 
 `refine(isAbsolute)` 把谓词当**值**交给 zod——模块在服务构造那一刻持有的那个
-`isAbsolute` 函数。插件的内建桥接（`lib/fs-shim.js`）替换 `node:path.isAbsolute`
+`isAbsolute` 函数。插件的内建桥接（`lib/fs/fs-shim.js`）替换 `node:path.isAbsolute`
 并调用 `syncBuiltinESMExports()`，那只能更新 ESM **绑定**：
 
 | 调用方 | 读绑定还是读值 | 补丁是否生效 |
@@ -60,7 +60,7 @@ const directorySchema = z$1.string().min(1).refine((value) => isAbsolute(value))
 
 ### 插件侧补丁
 
-`lib/patch-projection.js` 把**已注册**单元的两个 schema 换成惰性判定（`ssh://` 直接
+`lib/patch/patch-projection.js` 把**已注册**单元的两个 schema 换成惰性判定（`ssh://` 直接
 放行，其余交还原 schema），并用一层 `register` 包装覆盖「插件先加载、单元后注册」的顺序。
 放宽范围只有 `ssh://` 一种形态：相对路径、空字符串照旧被拒，`null` 照旧通过，
 其它投影单元完全不动。安装点在 `lib/index.js` 的
@@ -83,7 +83,7 @@ const directorySchema = z$1.string().min(1).refine((value) => isAbsolute(value))
 >
 > 判别式因此是：探测时把 `node:path.isAbsolute` 换成一次性的记账包装，
 > 看 schema 是否**调用了它**。捕获了函数值的 schema 永远不会碰这个属性；
-> 真正读了绑定的才会。见 `lib/path-binding.js` 的 `acceptsByReadingBinding`。
+> 真正读了绑定的才会。见 `lib/patch/patch-projection.js` 底部的 `observePathBindingReads`。
 
 这个结论**不走 `ctx.logger`**——本部署没有 console exporter，`info` 进一个无人读取的环形缓冲，
 `debug` 更是低于所有默认级别。所以它落在两个真正能到达的地方：
@@ -138,16 +138,18 @@ DSH_SSH_WORKSPACE_DISABLE_UPSTREAM_WORKAROUNDS=1   # 重启 DSH
 
 1. `lib/index.js`：删掉带 `UPSTREAM WORKAROUND #1` 框注的
    `ctx.inject(['sessionProjections'], …)` 块，以及顶部 `patch-projection.js` 的 import；
-2. 删 `lib/patch-projection.js`；
+2. 删 `lib/patch/patch-projection.js`；并从 `lib/core/upstream-contract.js` 的 `CONTRACTS` 里
+   移除 `UPSTREAM-1-working-directory-isAbsolute` 条目——否则 `tests/upstream-contract-smoke.mjs`
+   仍会声明该模块存在而变红（该契约表是 grep id 能列出「删除时需触碰的全部位置」的前提）；
 3. 删 `tests/projection-relax-smoke.mjs`、`tests/projection-real-smoke.mjs`，
    并从 `tests/run.mjs` 的 `SUITES` 里去掉 `projection-relax`、`projection-real`；
 4. 删本页，并从 [docs/README.md](./README.md)、根 `README.md` / `README.en.md`
    的文档索引里去掉这一行；
 5. 更新 `docs/architecture.md` 的「一处补丁打不到的地方：按值捕获的 schema」一节——
    该节描述的是缺陷本身，删掉补丁后可以整节移除，或改成「宿主已修复」的一行说明；
-6. `lib/engine.js`：删掉 `upstreamWorkarounds` 字段与 `noteUpstreamWorkaround()`；
-   `lib/tools.js` 的 status 输出与 `lib/routes.js` 的 status 路由去掉 `upstreamWorkarounds`，
-   `lib/diagnostics.js` 去掉 `KINDS.upstream`（连同 `tests/diagnostics-smoke.mjs` 里对应的断言）；
+6. `lib/engine/engine.js`：删掉 `upstreamWorkarounds` 字段与 `noteUpstreamWorkaround()`；
+   `lib/surface/tools.js` 的 status 输出与 `lib/routes/workspaces.js` 的 status 路由去掉 `upstreamWorkarounds`，
+   `lib/core/diagnostics.js` 去掉 `KINDS.upstream`（连同 `tests/diagnostics-smoke.mjs` 里对应的断言）；
 7. [upstream-workaround-pattern.md](./upstream-workaround-pattern.md) 的「本仓库的现状」
    一节改成「当前没有登记在案的补丁」——**那一页不要删**，它讲的是方法，不是这个实例；
 8. `CHANGELOG.md` 记一条「移除 UPSTREAM-1 临时补丁」。

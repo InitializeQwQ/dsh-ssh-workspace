@@ -29,12 +29,21 @@
  * The pickers fall back to the SFTP route for any answer that is not exactly
  * this shape; `routes-smoke` owns that half.
  *
+ * ## Windows
+ *
+ * The command is POSIX shell, so this suite needs a `sh` — Git Bash or MSYS
+ * provides one, and a checkout without it SKIPs rather than fails. Where one is
+ * present the paths are handed over in the shell's own spelling (`/c/Users/...`
+ * for `C:\Users\...`) and the echoed path is compared against both. The
+ * permission cases (an unreadable directory, a directory nobody may write) are
+ * skipped there: chmod on Windows does not produce those states, so asserting
+ * them would assert the platform, not the command.
+ *
  * Run: node tests/dirs-listing-smoke.mjs
  */
 
 import { spawnSync } from 'node:child_process'
-import { chmod, mkdir, mkdtemp, rm, symlink, writeFile } from 'node:fs/promises'
-import { realpathSync } from 'node:fs'
+import { chmod, mkdir, mkdtemp, readdir, rm, symlink, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import path from 'node:path'
 import { fileURLToPath, pathToFileURL } from 'node:url'
@@ -53,22 +62,60 @@ function check (label, ok, detail) {
 
 console.log('\n=== dirs listing smoke ===\n')
 
-if (process.platform === 'win32') {
+const isWindows = process.platform === 'win32'
+const hasShell = spawnSync('sh', ['-c', 'exit 0'], { stdio: 'ignore' }).status === 0
+if (!hasShell) {
   console.log('  SKIP  needs a POSIX shell (this suite runs `sh`)')
   console.log('\n=== 0 passed, 0 failed, 1 suite skipped ===')
   process.exit(0)
 }
 
-const coreRoot = process.env.DSH_CORE_ROOT
-if (!coreRoot) {
-  console.log('  SKIP  DSH_CORE_ROOT is not set (needs @deepseek-ai/dsh-fs)')
-  console.log('\n=== 0 passed, 0 failed, 1 suite skipped ===')
-  process.exit(0)
+/**
+ * The path as the POSIX shell sees it.
+ *
+ * The command under test is shipped to a remote host, where the path is already
+ * POSIX. Locally it has to be translated, or `sh` reads `C:\Users\me` as a
+ * relative name with a colon in it. Only the Windows spelling changes; a POSIX
+ * checkout gets its own path back untouched.
+ *
+ * @param {string} target - a native absolute path.
+ * @returns {string} the same path in shell spelling.
+ */
+function shellPath (target) {
+  if (!isWindows) return target
+  return target
+    .replace(/\\/gu, '/')
+    .replace(/^([A-Za-z]):/u, (_match, drive) => `/${drive.toLowerCase()}`)
 }
-process.env.DSH_PEER_ROOT = [coreRoot, process.env.DSH_PEER_ROOT].filter(Boolean).join(path.delimiter)
+
+/**
+ * Whether the path the shell echoed back names the directory we asked for.
+ *
+ * @param {string} echoed - the path from the parsed listing.
+ * @param {string} native - the native path it should name.
+ * @returns {boolean} true when they are the same directory.
+ */
+function samePath (echoed, native) {
+  return echoed === native || echoed === shellPath(native)
+}
+
+// The route family imports the fence helpers from remote-fs.js, which needs the
+// Host peers at load time. A bare checkout has none, so build the same stub root
+// tests/run.mjs builds and point the resolver at it BEFORE the import —
+// otherwise this suite would skip in CI and prove nothing.
+if (!process.env.DSH_CORE_ROOT && process.env.DSH_NO_PEER_STUBS !== '1') {
+  const { installPeerStubs } = await import(pathToFileURL(path.join(pluginRoot, 'tests', 'peer-stubs.mjs')).href)
+  process.env.DSH_CORE_ROOT = installPeerStubs(path.join(pluginRoot, 'tests', '.peer-stubs'))
+}
+// DSH_CORE_ROOT alone is not enough for this import chain: peers.js searches
+// DSH_PEER_ROOT and the installed profiles, but never DSH_CORE_ROOT, so a stub
+// tree would be built and then ignored.
+if (process.env.DSH_CORE_ROOT) {
+  process.env.DSH_PEER_ROOT = [process.env.DSH_CORE_ROOT, process.env.DSH_PEER_ROOT].filter(Boolean).join(path.delimiter)
+}
 
 const { dirsListingCommand, parseDirsListing, entriesListingCommand, parseEntriesListing } = await import(
-  pathToFileURL(path.join(pluginRoot, 'lib', 'routes.js')).href
+  pathToFileURL(path.join(pluginRoot, 'lib', 'routes', 'entries.js')).href
 )
 
 /**
@@ -81,7 +128,7 @@ const { dirsListingCommand, parseDirsListing, entriesListingCommand, parseEntrie
  * @returns {{parse: object|null, result: object, command: string}} the parsed answer and the raw run.
  */
 function list (dir, limit, cwd) {
-  const command = dirsListingCommand(dir, limit)
+  const command = dirsListingCommand(dir === '' ? '' : shellPath(dir), limit)
   const result = spawnSync('sh', ['-c', command], {
     cwd: cwd ?? pluginRoot,
     encoding: 'utf8',
@@ -89,6 +136,7 @@ function list (dir, limit, cwd) {
   const outcome = { exitCode: result.status, stdout: result.stdout ?? '', stderr: result.stderr ?? '' }
   return { command, result: outcome, parse: parseDirsListing(outcome, limit) }
 }
+
 
 /**
  * The all-entries variant: directories AND files, directories first.
@@ -99,7 +147,7 @@ function list (dir, limit, cwd) {
  * @returns {{parse: object|null, result: object, command: string}} the parsed answer and the raw run.
  */
 function listAll (dir, limit, cwd) {
-  const command = entriesListingCommand(dir, limit)
+  const command = entriesListingCommand(dir === '' ? '' : shellPath(dir), limit)
   const result = spawnSync('sh', ['-c', command], {
     cwd: cwd ?? pluginRoot,
     encoding: 'utf8',
@@ -115,10 +163,20 @@ try {
   }
   await mkdir(path.join(root, 'alpha', 'inner'))
   await writeFile(path.join(root, 'notes.txt'), 'x')
-  await symlink('alpha', path.join(root, 'linkdir'))
-  await symlink('/nonexistent', path.join(root, 'dangling'))
-  await chmod(path.join(root, 'locked'), 0o555)
-  await chmod(path.join(root, 'noread'), 0o300)
+  // Symlinks need a privilege Windows does not grant by default. Their point
+  // here is that `ls -p` never marks one as a directory, and a plain file
+  // covers that too — so they are created where the platform allows it and
+  // never depended on for a count.
+  await symlink('alpha', path.join(root, 'linkdir')).catch(() => {})
+  await symlink('/nonexistent', path.join(root, 'dangling')).catch(() => {})
+  const DIRS = '-dash,.hidden,alpha,beta,locked,noread,with space'
+  // chmod does not deny access on Windows, so these two states cannot be built
+  // there and the assertions that need them say so instead of failing.
+  const permissions = !isWindows
+  if (permissions) {
+    await chmod(path.join(root, 'locked'), 0o555)
+    await chmod(path.join(root, 'noread'), 0o300)
+  }
 
   // ---- the real command ------------------------------------------------------
 
@@ -126,7 +184,7 @@ try {
   {
     const { parse, result } = list(root, 500)
     check('the command answers with the subdirectories',
-      parse !== null && parse.names.join() === '-dash,.hidden,alpha,beta,locked,noread,with space',
+      parse !== null && parse.names.join() === DIRS,
       parse === null ? result.stderr.trim() : parse.names.join())
     check('...counted once each, files and symlinks excluded',
       parse !== null && parse.total === 7 && !parse.names.includes('notes.txt') &&
@@ -137,7 +195,7 @@ try {
         parse.names.includes('.hidden'))
     check('...and the account can write there', parse?.writable === true, String(parse?.writable))
     check('...echoing the directory it listed',
-      parse?.path === root, `${String(parse?.path)} vs ${root}`)
+      parse !== null && samePath(parse.path, root), `${String(parse?.path)} vs ${root}`)
     check('the shell reports the true total on stderr, not on stdout',
       result.stderr.includes('__dsh_ssh_ws_dirs__ 7 1 ') && !result.stdout.includes('__dsh_ssh_ws_dirs__'),
       result.stderr.trim())
@@ -153,10 +211,22 @@ try {
   }
 
   {
+    // The empty path means "the login directory", and the command answers with
+    // whatever `pwd -P` says — which is the SHELL's spelling, not ours. On
+    // Windows with Git Bash that is not even the translated path: `/tmp` is a
+    // mount of `%LOCALAPPDATA%\Temp`, so a temp dir under it comes back as
+    // `/tmp/dsh-dirs-listing-xxxx` while `shellPath()` would have said
+    // `/c/Users/.../Temp/dsh-dirs-listing-xxxx`. Comparing against either of
+    // ours would assert the mount table, not the command.
+    //
+    // So the expectation is asked of the same shell, in a separate invocation:
+    // the command must echo the resolved directory, and that directory must be
+    // the one holding the seven folders built above.
+    const shellCwd = spawnSync('sh', ['-c', 'pwd -P'], { cwd: root, encoding: 'utf8' }).stdout?.trim()
     const { parse } = list('', 500, root)
     check('an empty path lists and resolves the login directory in one round trip',
-      parse !== null && parse.path === realpathSync(root) && parse.names.length === 7,
-      JSON.stringify({ path: parse?.path, names: parse?.names.length }))
+      parse !== null && parse.path === shellCwd && parse.names.length === 7,
+      JSON.stringify({ path: parse?.path, shellCwd, names: parse?.names.length }))
   }
 
   {
@@ -164,35 +234,36 @@ try {
     await mkdir(quoted)
     const { parse } = list(quoted, 10)
     check('a directory whose name carries a quote is quoted, not interpolated',
-      parse !== null && parse.total === 0 && parse.path === quoted, JSON.stringify(parse))
+      parse !== null && parse.total === 0 && samePath(parse.path, quoted), JSON.stringify(parse))
     await rm(quoted, { recursive: true, force: true })
   }
 
   {
     const { parse } = list(`${root}/`, 10)
     check('a trailing slash is echoed as given and still lists',
-      parse !== null && parse.path === `${root}/` && parse.total === 7, JSON.stringify(parse))
+      parse !== null && samePath(parse.path, `${root}/`) && parse.total === 7, JSON.stringify(parse))
   }
 
   // ---- the all-entries variant ------------------------------------------------
 
   console.log('[directories and files]')
+  const files = (await readdir(root)).filter(name => !DIRS.split(',').includes(name)).sort()
   {
     const { parse, result } = listAll(root, 500)
     check('the all-entries command lists directories first, then files',
       parse !== null &&
         parse.names.slice(0, 7).join() === '-dash,.hidden,alpha,beta,locked,noread,with space' &&
-        parse.names.slice(7).sort().join() === 'dangling,linkdir,notes.txt',
+        parse.names.slice(7).sort().join() === files.join(),
       parse === null ? result.stderr.trim() : parse.names.join())
     check('...typing the leading names by position, not a per-name column',
-      parse?.dirCount === 7 && parse?.total === 10, JSON.stringify(parse))
+      parse?.dirCount === 7 && parse?.total === 7 + files.length, JSON.stringify(parse))
     check('...and the account can write there', parse?.writable === true, String(parse?.writable))
   }
 
   {
     const { parse } = listAll(root, 3)
     check('the all-entries cap spends on directories first',
-      parse?.names.length === 3 && parse?.dirCount === 3 && parse?.total === 10 &&
+      parse?.names.length === 3 && parse?.dirCount === 3 && parse?.total === 7 + files.length &&
         parse.names.every(name => ['-dash', '.hidden', 'alpha'].includes(name)),
       JSON.stringify(parse))
   }
@@ -200,8 +271,8 @@ try {
   {
     const { parse } = listAll(root, 9)
     check('...and only then lets files into the remaining room',
-      parse?.names.length === 9 && parse?.dirCount === 7 &&
-        parse.names.slice(7).join() === 'dangling,linkdir',
+      parse?.names.length === 7 + Math.min(2, files.length) && parse?.dirCount === 7 &&
+        parse.names.slice(7).join() === files.slice(0, 2).join(),
       JSON.stringify(parse))
   }
 
@@ -237,14 +308,16 @@ try {
     const { parse } = list(path.join(root, 'notes.txt'), 10)
     check('a file is a fallback too (only directories are listed)', parse === null, JSON.stringify(parse))
   }
-  if (typeof process.getuid === 'function' && process.getuid() !== 0) {
+  if (permissions && typeof process.getuid === 'function' && process.getuid() !== 0) {
     const { parse } = list(path.join(root, 'noread'), 10)
     check('an unreadable directory is a fallback, so SFTP can report the real error',
       parse === null, JSON.stringify(parse))
     check('a writable-by-nobody directory reports writable:false',
       list(path.join(root, 'locked'), 10).parse?.writable === false)
   } else {
-    console.log('  SKIP  running as root: the permission cases cannot be exercised')
+    console.log(permissions
+      ? '  SKIP  running as root: the permission cases cannot be exercised'
+      : '  SKIP  Windows: chmod cannot deny access, so the permission cases have no state to build')
   }
 
   // ---- the parser is strict about the shape it accepts ----------------------

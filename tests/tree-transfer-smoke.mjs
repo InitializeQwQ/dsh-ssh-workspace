@@ -15,9 +15,9 @@
  * Run: node tests/tree-transfer-smoke.mjs
  */
 
-import { readFileSync } from 'node:fs'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
+import { clientSource as clientBundleSource } from './support/client-source.mjs'
 
 const here = path.dirname(fileURLToPath(import.meta.url))
 const pluginRoot = path.resolve(here, '..')
@@ -36,7 +36,7 @@ function check (name, condition, detail) {
 
 console.log('\n=== tree transfer smoke ===\n')
 
-const clientSource = readFileSync(path.join(pluginRoot, 'lib/client.js'), 'utf8')
+const clientSource = clientBundleSource(pluginRoot)
 
 /**
  * Pull one top-level `function name (...) { ... }` out of the client source by
@@ -127,7 +127,9 @@ check('a directory download is a real action, not an apology',
     !clientSource.includes('downloadDirUnsupported'))
 check('the browser reuses the streaming download route',
   clientSource.includes('const route = isDir ? API.downloadTree : API.download') &&
-    clientSource.includes('fetch(`${route}${query}`)'))
+    // The fetch now carries an abort signal, so the call is `fetch(url, init)`.
+    // Pin the URL expression — the route the browser reuses — not the arity.
+    clientSource.includes('fetch(`${route}${query}`, '))
 check('a directory download goes to the archive route',
   clientSource.includes('const route = isDir ? API.downloadTree : API.download') &&
     clientSource.includes('isDir ? API.downloadTree : API.download'))

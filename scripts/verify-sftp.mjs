@@ -1,7 +1,7 @@
 /**
  * Verify the upload/download SFTP mechanics against a real host, without DSH.
  *
- * `routes.js` imports the host's filesystem seam and cannot load outside DSH,
+ * The route family imports the host's filesystem seam and cannot load outside DSH,
  * but the write path it delegates to is plain ssh2 + the plugin's own
  * primitives. This reproduces that exact sequence — mkdirp the parent, write a
  * sibling staging file, rename onto the destination, clean up on failure — so
@@ -23,7 +23,13 @@ if (alias === undefined) {
 }
 const remoteDir = (process.argv[3] ?? '/tmp').replace(/\/+$/u, '')
 const dshHome = process.env.DSH_HOME ?? path.join(homedir(), '.dsh')
-const store = JSON.parse(readFileSync(path.join(dshHome, 'dsh-ssh.json'), 'utf8'))
+// The editable store moved into a plugin-private subdirectory; older installs
+// still keep it at the $DSH_HOME root. Read the new path first, fall back to the
+// legacy one so this script keeps working across the migration.
+const newStorePath = path.join(dshHome, 'dsh-ssh-workspace', 'dsh-ssh.json')
+const legacyStorePath = path.join(dshHome, 'dsh-ssh.json')
+const storePath = existsSync(newStorePath) ? newStorePath : legacyStorePath
+const store = JSON.parse(readFileSync(storePath, 'utf8'))
 const hosts = Array.isArray(store.hosts) ? store.hosts : Object.values(store.hosts ?? {})
 const host = hosts.find(h => h.alias === alias)
 if (host === undefined) {

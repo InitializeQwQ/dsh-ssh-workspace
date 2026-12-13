@@ -7,7 +7,7 @@
  * means "let each item open its own save dialog" — ten rows, ten dialogs.
  *
  * Two things had to change for one dialog to be enough, and both are pinned
- * here as SHIPPED code, lifted out of `lib/client.js` the same way the other
+ * here as SHIPPED code, lifted out of `lib/client/client.js` the same way the other
  * client suites do it (a retyped copy would prove nothing about what the
  * browser gets):
  *
@@ -25,8 +25,12 @@ import { readFileSync } from 'node:fs'
 import path from 'node:path'
 import { fileURLToPath, pathToFileURL } from 'node:url'
 
+import { createHost } from './support/plugin-host.mjs'
+import { clientSource } from './support/client-source.mjs'
+
 const here = path.dirname(fileURLToPath(import.meta.url))
-const source = readFileSync(path.join(here, '..', 'lib', 'client.js'), 'utf8')
+const pluginRoot = path.resolve(here, '..')
+const source = clientSource(pluginRoot)
 
 let passed = 0
 const failures = []
@@ -102,7 +106,7 @@ const ITEMS = [
 // ---- the fallback that makes one dialog enough ----------------------------
 {
   // No File System Access API at all: the host chooser answers instead.
-  const ctx = { get: (name) => (name === 'uiWorkspace' ? { pickDirectory: async () => 'C:\\Users\\u\\Downloads' } : undefined) }
+  const ctx = createHost({ services: { uiWorkspace: { pickDirectory: async () => 'C:\\Users\\u\\Downloads' } } }).ctx
   const { pickDirTarget } = api({ window: {} })
   const folder = await pickDirTarget(ctx)
   check('without the browser picker the HOST chooser supplies a plain path',
@@ -223,14 +227,14 @@ const ITEMS = [
     (source.match(/pickDirTarget\(ctx\)/gu) ?? []).length === 1,
     'the batch surface stopped asking for a single destination')
   check('...and routes it through the one shared batch enqueue',
-    /function requestBatchDownload \(chosen, skipped, ctx\)[\s\S]{0,2600}?enqueueDownloadsInto\(/u.test(source),
+    /function requestBatchDownload \(chosen, skipped, ctx, sessionId\)[\s\S]{0,2600}?enqueueDownloadsInto\(/u.test(source),
     'a surface grew its own per-item destination handling')
   // One entry point decides between "a save dialog for this one file" and "one
   // folder for the whole selection". Both the row menu and the keyboard resolve
   // their targets first and then call THIS, so no second batch path can pick a
   // different set than the one the confirmation named.
   check('one gesture entry decides between a single file and a batch',
-    /async function downloadRows \(items, ctx\)[\s\S]{0,1200}?requestBatchDownload\(chosen, skipped, ctx\)/u.test(source),
+    /async function downloadRows \(items, ctx, sessionId\)[\s\S]{0,1200}?requestBatchDownload\(chosen, skipped, ctx, sessionId\)/u.test(source),
     'the single-file and batch paths forked again')
   check('...and the old separate batch function is gone',
     !/function downloadTreeItems/u.test(source),
@@ -314,22 +318,25 @@ const ITEMS = [
 
 // ---- the server side: a folder download is now a folder -------------------
 {
-  const routes = readFileSync(path.join(here, '..', 'lib', 'routes.js'), 'utf8')
+  const routes = readFileSync(path.join(here, '..', 'lib', 'routes', 'transfers.js'), 'utf8')
+  const kit = readFileSync(path.join(here, '..', 'lib', 'routes', 'kit.js'), 'utf8')
   check('the transfer route walks a remote tree down when recursive is set',
-    /recursive && direction === 'download'/u.test(routes) && /await downloadTree\(engine, \{/u.test(routes),
+    /recursive && direction === 'download'/u.test(routes) && /withOperationJournal\(engine,[\s\S]{0,200}?downloadTree\(engine, \{/u.test(routes),
     'a recursive download still falls through to the single-file branch')
   check('...and a cancelled request aborts the walk instead of finishing it',
     /abortOnClientGone/u.test(routes) && /signal,\s*\n\s*onConflict/u.test(routes),
     'closing the panel no longer stops the copy')
+  // The helper itself lives in routes/kit.js; the route that uses it is still
+  // checked above, so the pair still proves "the walk is wired to a signal".
   check('the abort listener is on the RESPONSE, not the request',
-    /res\.once\?\.\('close', onClose\)/u.test(routes) &&
+    /res\.once\?\.\('close', onClose\)/u.test(kit) &&
       // The OTHER two `req.once('close')` listeners belong to the streaming
       // download routes, which check `res.writableEnded` and are unrelated to
       // this helper. What must not exist is one inside `abortOnClientGone`.
-      !/function abortOnClientGone[\s\S]{0,400}req\.once\?\.\('close'/u.test(routes),
+      !/function abortOnClientGone[\s\S]{0,400}req\.once\?\.\('close'/u.test(kit),
     'the signal fires as soon as the request body is read, aborting every transfer')
   check('a normal completion is not mistaken for an abandonment',
-    /res\.writableFinished !== true/u.test(routes),
+    /res\.writableFinished !== true/u.test(kit),
     'a finished transfer would abort its own final write')
 }
 

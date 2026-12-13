@@ -2,7 +2,7 @@
  * Real-transport reconnect: the trigger, not the branch.
  *
  * `reconnect-smoke` drives the scheduler with an injected clock and a fake
- * `attempt`; `replay-smoke` and `host-key-smoke` set `record.broken` by hand.
+ * `attempt`; `replay-smoke` and `host-intent-smoke` set `record.broken` by hand.
  * All three prove what the code does *after* it learns the connection is dead.
  * None of them proves the connection ever gets reported dead — that is
  * `client.on('close')` firing on a socket the process did not close, and a
@@ -24,8 +24,8 @@
  * Run: node tests/fake-transport-smoke.mjs
  */
 
-import { EventEmitter } from 'node:events'
-import { mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import { EventEmitter, getEventListeners } from 'node:events'
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { createRequire } from 'node:module'
 import { tmpdir } from 'node:os'
 import path from 'node:path'
@@ -79,9 +79,9 @@ if (coreRoot === undefined) {
 }
 
 const { startFakeSshServer, freshHostKey } = await import(pathToFileURL(path.join(supportDir, 'fake-ssh-server.mjs')).href)
-const { HostConfigStore } = await import(pathToFileURL(path.join(pluginRoot, 'lib', 'store.js')).href)
-const { HostStore } = await import(pathToFileURL(path.join(pluginRoot, 'lib', 'hosts.js')).href)
-const { SshWorkspaceEngine } = await import(pathToFileURL(path.join(pluginRoot, 'lib', 'engine.js')).href)
+const { HostConfigStore } = await import(pathToFileURL(path.join(pluginRoot, 'lib', 'hosts', 'store.js')).href)
+const { HostStore } = await import(pathToFileURL(path.join(pluginRoot, 'lib', 'hosts', 'hosts.js')).href)
+const { SshWorkspaceEngine } = await import(pathToFileURL(path.join(pluginRoot, 'lib', 'engine', 'engine.js')).href)
 
 const cleanups = []
 const track = (fn) => { cleanups.push(fn) }
@@ -347,6 +347,71 @@ console.log('\n[5] every command channel opens with a real options bag')
   check('the retry drops the flag', calls[1]?.agentForward === undefined, JSON.stringify(calls[1]))
   check('the command still runs', retried.success === true && retried.stdout.includes('retried'), JSON.stringify(retried))
   check('the refusal is reported, not hidden', retried.forwardingRefused === true, JSON.stringify(retried))
+
+  // A signal that is ALREADY aborted must not open a channel: the abort
+  // listener only fires on a future edge, so without the entry check a caller
+  // that had given up would still run the command on the remote host.
+  const abortedEngine = new SshWorkspaceEngine({ reconnect: false, sweepIntervalMs: 3_600_000 })
+  track(() => abortedEngine.dispose())
+  let abortedCalls = 0
+  const hangingClient = {
+    exec (_command, _options, callback) {
+      abortedCalls += 1
+      const stream = new EventEmitter()
+      stream.stderr = new EventEmitter()
+      stream.signal = () => {}
+      stream.close = () => {}
+      callback(undefined, stream)
+    },
+  }
+  abortedEngine.acquire = async () => ({
+    alias: 'fake', client: hangingClient, idleAt: Date.now(), inFlight: 0, holds: 0, broken: false, agentForward: false,
+  })
+  abortedEngine.closeRecord = () => {}
+  const preAborted = new AbortController()
+  preAborted.abort()
+  const refusedBeforeDial = await abortedEngine.exec('fake', 'echo nope', { signal: preAborted.signal, audit: false })
+  check('an already aborted signal runs nothing', abortedCalls === 0, String(abortedCalls))
+  check('...and says the command was aborted', refusedBeforeDial.success === false && /aborted/u.test(refusedBeforeDial.error ?? ''),
+    JSON.stringify(refusedBeforeDial))
+
+  // The listener must be released on EVERY settle path, not just `close`.
+  // A timeout used to leave the abort closure (and its stream) attached to the
+  // caller's signal for as long as that signal lived.
+  const listenerController = new AbortController()
+  const timedOut = await abortedEngine.exec('fake', 'echo hangs', {
+    signal: listenerController.signal,
+    timeoutMs: 20,
+    audit: false,
+  })
+  check('a channel that never closes still times out', timedOut.success === false && timedOut.timedOut === true, JSON.stringify(timedOut))
+  check('...and the abort listener is removed', getEventListeners(listenerController.signal, 'abort').length === 0,
+    String(getEventListeners(listenerController.signal, 'abort').length))
+
+  // `timeoutMs: 0` is an explicit "no budget" (a background job), NOT the 60 s
+  // default and NOT an immediate timer. Arming `setTimeout(…, 0)` would kill
+  // every background command on the next tick, so this drives a channel that
+  // closes on its own AFTER a delay and asserts it was allowed to finish. The
+  // hanging client above cannot show this: with no budget it hangs by design.
+  const slowCloseClient = {
+    exec (_command, _options, callback) {
+      abortedCalls += 1
+      const stream = new EventEmitter()
+      stream.stderr = new EventEmitter()
+      stream.signal = () => {}
+      stream.close = () => {}
+      callback(undefined, stream)
+      setTimeout(() => stream.emit('close', 0), 150)
+    },
+  }
+  abortedEngine.acquire = async () => ({
+    alias: 'fake', client: slowCloseClient, idleAt: Date.now(), inFlight: 0, holds: 0, broken: false, agentForward: false,
+  })
+  const unbounded = await abortedEngine.exec('fake', 'sleep 0.2; echo unbounded', { timeoutMs: 0, audit: false })
+  check('timeoutMs 0 means no budget, not an immediate deadline',
+    unbounded.timedOut !== true && unbounded.success === true, JSON.stringify(unbounded))
+  const bounded = await abortedEngine.exec('fake', 'sleep 0.2; echo bounded', { timeoutMs: 50, audit: false })
+  check('...while a finite budget still cuts the same channel', bounded.timedOut === true, JSON.stringify(bounded))
 }
 
 // ======================================================= [6] config edit invalidates
@@ -418,6 +483,94 @@ console.log('\n[6] editing the SSH config drops a live connection')
   check('the edit does not cancel the reconnect loop permanently',
     engine.reconnector?.stateOf?.('fake') === undefined,
     JSON.stringify(engine.reconnector?.list?.()))
+}
+
+// ================================================ [probe] an unsaved form, dialed
+//
+// The host editor's 「测试」 must answer about the fields on screen, which are
+// not in the store yet. So the descriptor is built from the FORM and dialed
+// directly — the connection must come up, and it must not survive the probe:
+// a test that left a pooled socket behind would make the panel claim the host
+// is connected, and a reconnect loop would start retrying a host nobody saved.
+console.log('[probe] an unsaved form is dialed and then hung up')
+{
+  const server = await startFakeSshServer({ pluginRoot, password: 'sekret' })
+  track(() => server.close())
+  const engine = await engineOver(server)
+  const resolved = engine.store.descriptorForForm({
+    alias: '',
+    host: '127.0.0.1',
+    port: server.port,
+    user: 'tester',
+    auth: { kind: 'password', password: 'sekret' },
+  })
+  check('a form with no alias still resolves to a dialable descriptor',
+    resolved.host === '127.0.0.1' && resolved.port === server.port && resolved.auth.kind === 'password' && resolved.alias === '(unsaved host)',
+    JSON.stringify({ ...resolved, auth: { ...resolved.auth, password: '***' } }))
+  const before = server.connections
+  const storeFile = engine.store.entryStore.path
+  const storeBefore = readFileSync(storeFile, 'utf8')
+  // A saved PASSWORD must not leave the machine before the user has trusted the
+  // key: a probe is a question, and pinning a key is a decision only a real
+  // connection makes. (A key-based form carries no secret to leak and is still
+  // dialed; this one carries a password, so it is refused up front.)
+  let unpinnedRefusal = null
+  try {
+    await engine.probeDescriptor(resolved)
+  } catch (error) {
+    unpinnedRefusal = error
+  }
+  check('an unpinned host key refuses to send the saved password',
+    unpinnedRefusal !== null && unpinnedRefusal.fatal === true, String(unpinnedRefusal?.message))
+  check('...and tells the user how to unblock it',
+    /Connect once to record the key/u.test(String(unpinnedRefusal?.message)), String(unpinnedRefusal?.message))
+  check('...after a real handshake attempt on a real socket',
+    server.connections > before, `${before} → ${server.connections}`)
+  check('...and pools nothing: a probe is not a connection',
+    engine.pool.size === 0, String(engine.pool.size))
+  check('...and arms no reconnect loop', engine.reconnector?.stateOf?.('fake') === undefined,
+    JSON.stringify(engine.reconnector?.list?.()))
+  // Nothing is WRITTEN. A probe is a question, not a trust decision, so the
+  // store file must come back byte-identical — no host entry, and no
+  // known-hosts row pinned under the placeholder alias the probe used.
+  check('...and leaves the store file byte-identical',
+    readFileSync(storeFile, 'utf8') === storeBefore, 'the probe rewrote the store')
+  check('...so no host key is pinned for the unsaved alias',
+    engine.store.knownHostKey('(unsaved host)') === undefined,
+    JSON.stringify(engine.store.knownHostKey('(unsaved host)')))
+
+  // A saved host: connect once so the key IS pinned, then probe the same alias
+  // and check the store does not move again. Pinning is not a verifier's only
+  // duty either — a probe that skipped the comparison would call a
+  // MITM-presented host "reachable".
+  await engine.acquire('fake')
+  check('a real connection still pins the host key', engine.store.knownHostKey('fake') !== undefined,
+    JSON.stringify(engine.store.knownHostKey('fake')))
+  engine.forget('fake')
+  const pinnedStore = readFileSync(storeFile, 'utf8')
+  const again = await engine.probeDescriptor(engine.store.resolve('fake'))
+  check('probing a saved host answers as well', Number.isFinite(again.durationMs), JSON.stringify(again))
+  check('...and writes nothing either', readFileSync(storeFile, 'utf8') === pinnedStore,
+    'the probe rewrote the store')
+
+  // The refusal is the whole point of the button: a wrong password must come
+  // back as the server's answer, not as a green tick.
+  const wrong = engine.store.descriptorForForm({
+    alias: 'fake',
+    host: '127.0.0.1',
+    port: server.port,
+    user: 'tester',
+    auth: { kind: 'password', password: 'not-the-password' },
+  })
+  let refusal = null
+  try {
+    await engine.probeDescriptor(wrong)
+  } catch (error) {
+    refusal = error
+  }
+  check('a refused password fails the probe', refusal !== null, 'the probe reported success')
+  check('...with the transport\'s own words',
+    /authentication|All configured|Permission denied/iu.test(refusal?.message ?? ''), String(refusal?.message))
 }
 
 // ==================================================================== cleanup

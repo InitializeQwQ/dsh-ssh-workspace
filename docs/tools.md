@@ -32,17 +32,6 @@
 "not lossless JSON" 并拒绝调用。`description` 缺席与「用户没写描述」在语义上相同，所以缺席
 是更诚实的编码。
 
-另有两个并列的「没列出来的条目」字段，它们的含义不同，不合并：
-
-| 字段 | 说明 |
-| --- | --- |
-| `skipped[]` | 配了但**无法使用**（如 `ProxyCommand`），每项是原因文本 |
-| `storeError` | 主机存储整个读不出来（"没有主机"与"看不见主机"必须可分） |
-
-能解析的 `~/.ssh/config` 块**一律是 `hosts[]` 里的一行**，不按目标筛条目：
-`github.com` 这类只为 `git push` 绑定密钥的块也在列表里，挂载时才会因没有登录
-shell 失败并报出原因。
-
 ## ssh_workspace_mount
 
 把远端目录挂载为工作区。挂载前会先 `stat` 验证目录**真实存在且是目录**，
@@ -62,12 +51,16 @@ shell 失败并报出原因。
 ## ssh_workspace_unmount
 
 停用一个已挂载的远端目录。**默认不删除任何东西**：工作区记录保留（侧边栏那一行
-仍在，置灰且按钮不可点），会话也**保留不归档**——记录还在，那个分组就还在，把会话藏起来
+仍在，只置灰、不拦点击），会话也**保留不归档**——记录还在，那个分组就还在，把会话藏起来
 等于把用户特意保留的分组清空。
 
 停用后该工作区内的**所有操作都被拒绝**——读文件、列目录、写、变更监视、执行命令、
 开终端、跑 glob / grep / git、传输文件；SSH 连接本身保留（主机面板、
 不带 cwd 的 `ssh_workspace_exec`、端口转发都照常可用）。
+
+判据不是路径名，而是**还有没有根在服务它**：如果这条路径被另一个**已挂载**的根覆盖
+（典型：父目录已挂载，子目录曾被单独挂载又停用），它照常可用——拒绝它会让一个用户
+从没停用过的工作区变成坏的。反之，停用的父目录下、已挂载的子目录也不受影响。
 
 | 参数 | 必填 | 说明 |
 | --- | --- | --- |
@@ -80,16 +73,21 @@ shell 失败并报出原因。
 
 **两个模式的作用范围**（这是最容易搞错的一点）：
 
-| 模式 | 工作区记录 | 侧栏那一行 | 会话 |
-| --- | --- | --- | --- |
-| `detach`（默认） | 保留 | 保留，置灰且按钮不可点 | **保留，不归档** |
-| `deregister` | 删除 | 消失 | 归档 |
+| 模式 | 工作区记录 | 侧栏那一行 | 面板「已停用」那一行 | 会话 |
+| --- | --- | --- | --- | --- |
+| `detach`（默认） | 保留 | 保留，只置灰（仍可点） | 保留，可「启用」 | **保留，不归档** |
+| `deregister` | 删除 | 消失 | **消失** | 归档 |
 
-「保留记录却不保留会话」是自相矛盾的：`detach` 留住侧栏那个分组，就是为了让用户还能
-点开它；归档等于把分组内容清空——行还在，点开却是空的，比删掉更让人困惑。所以归档
-跟随「删除记录」，而不是一个独立开关。
+面板的「删除」（已挂载与已停用两段列表都有）发出的是同一个请求：确认行里的两个勾选框
+分别映射到这里的两件事——「删除工作区」决定 `mode`（勾上 `deregister`，不勾 `detach`），
+「删除会话」决定 `archiveSessions`。所以「只停用、但归档会话」在面板上是一个可选答案，
+而不再是矛盾项：`detach` 留住的分组确实会被清空，代价写在那个勾选框的悬停提示里，
+但「先别删记录、会话先清掉」也是真实诉求。两个都不勾时面板直接禁用确认按钮——没有可做的事，
+就不该假装执行一次。
 
-`deregister` 会同时清掉**持久停用清单**与**运行时围栏**两处标记。这样，同一路径稍后重新注册时可以正常挂载。`forget` 作为旧拼写被接受并归一化
+`deregister` 会同时清掉**持久停用清单**与**运行时围栏**两处标记。只删记录而不清
+标记，会留下一个「面板里还挂着启用按钮、实际任何地方都不存在」的工作区，而这个
+路径的运行时围栏又拒绝一切操作——用户无从恢复。`forget` 作为旧拼写被接受并归一化
 为 `deregister`，两者不会各自漂移。
 
 **归档是逐个进行的，失败不中断**：有正在跑回合 / 子智能体 / 后台任务的会话会被
@@ -98,6 +96,7 @@ registry 拒绝（这是它的文档化行为，本工具不传 `stopActivity`�
 
 > 本工具**没有**「删除会话」选项。DSH 没有公开的会话删除 API，绕过服务层直接
 > unlink 会话日志会留下孤儿数据，所以归档是这里能给出的最强且可恢复的语义。
+> 面板里那个「删除会话」勾选框走的也是归档，悬停提示写明了这一点。
 
 ## ssh_workspace_enable
 
@@ -123,6 +122,11 @@ ENOENT」的工作区。工作区记录若已被 `deregister` 模式删掉，会
 最近的诊断事件 `events[{ seq, at, kind, message, alias? }]`，
 以及 `fsPatched`（远端服务是否在役）。
 
+返回体另带 `provenance`：`connections` / `forwards` / `shells` / `capabilities` / `events`
+各自是 `{ kind, at }`，`kind` 为 `live` 或 `cached`，`at` 是这份数据被采集/建模时刻。
+一次调用只 gather 一次，support bundle 与 diagnosis 读同一份快照——两处各查一次会
+让「诊断看到的」与「状态看到的」在中间发生变化，而它们本来回答的是同一个问题。
+
 `mounted` 与 `disabled` 是互斥的两个集合：停用会把路径从前者移到后者。
 
 `events` 是最多 10 条、最新的在后的状态转换记录（`kind` 为 `connect` / `disconnect` /
@@ -130,6 +134,11 @@ ENOENT」的工作区。工作区记录若已被 `deregister` 模式删掉，会
 宿主不装 console exporter，`debug` 级别又低于所有 exporter 的默认级别，所以**这是唯一
 能被用户读到的连接历史**。排查「为什么刚才断了」「为什么文件树不刷新」先看这里——
 `degraded` 表示 `inotifywait` 推送失效退回轮询，或大文件读取退回了共享 SFTP 通道。
+
+`remoteSkills` 只在注册了 provider 时出现（`enabled` / `hosts[]` / `last{alias, at, skills, skipped, complete}`）；
+它回答的是「这次发现读了哪台主机、拿到几个、有没有跳过」，**不含技能正文也不含描述**——那些会进
+模型上下文，不该顺带出现在一次状态查询里。`enabled: false` 与「开启了但这台主机没技能」是两种
+不同的状态，前者不该被读成后者。
 
 `seams[]` 与 `upstreamWorkarounds[]` 是同一问题的两半，分开给：前者说「我这次的接缝接管
 装上了没有」（`installed` / `absent` / `failed`），后者说「宿主是不是已经不需要这条补丁了」。
@@ -139,7 +148,7 @@ ENOENT」的工作区。工作区记录若已被 `deregister` 模式删掉，会
 
 `seq` 是环形缓冲区的自增序号。它必须出现在返回值里，因为**环会淘汰旧条目**：没有 `seq`，
 两条相邻的记录看起来就是连续的，而实际的「中间漏掉了几条」正是判读一次断线所依据的信息。
-（这个字段一直由 `lib/diagnostics.js` 产生，只是最初的 schema 没声明它——DSH 0.2.2-rc.1
+（这个字段一直由 `lib/core/diagnostics.js` 产生，只是最初的 schema 没声明它——DSH 0.2.2-rc.1
 开始真正校验工具返回值，于是整个 status 调用被拒。）
 
 `shells[].startedIn` 是会话**启动时**所在的目录，不是当前目录（远端 shell 的当前目录从这里
@@ -164,10 +173,14 @@ ENOENT」的工作区。工作区记录若已被 `deregister` 模式删掉，会
 （`present` / `absent` / `unknown`），`text` 与面板渲染的是同一份措辞。**只有 `absent` 带
 `install` 提示**——给 `unknown` 也加提示，等于请用户去装一个他可能早有的工具。
 
-`commands[]`：最近 20 条远端命令（已脱敏），字段 `seq / at / alias / command / channel /
+`commands[]`：最近 20 条远端命令（**原样**，未脱敏），字段 `seq / at / alias / command / channel /
 durationMs / exitCode / timedOut`，以及可选的 `outcomeUnknown`、`refused`、`cwd`、`error`。
 `refused: true` 是唯一确定「没跑」的条目。渲染时只列失败、超时、结果未知与被拒绝的，因为
 一条成功的 `ls` 不是新闻。
+
+目录选择器的一轮往返列表**不进这个环**（`engine.exec` 的 `audit: false`）：它是一次界面读取，
+和 `sftp.readdir` 同性质，而后者从来也不在环里。若记进去，面板每敲一个键就会多出一条多行
+脚本，把用户真正跑过的命令冲走。
 
 `auditText`：同一份记录的可粘贴文本。`supportBundle`：完整诊断报告（面板与文档里叫「诊断
 报告」，字段名沿用 `supportBundle` 不变）——开头是 `## diagnosis` 判定，然后是版本、补丁
@@ -177,7 +190,7 @@ durationMs / exitCode / timedOut`，以及可选的 `outcomeUnknown`、`refused`
 `diagnosis`：面板状态灯的判定，`{ version, state, warn, unknown, findings[], notes[], text }`。
 `state` 三值——`ok` / `warn` / `unknown`——且**只有需要处理的事项才进 `findings`**，所以
 `findings` 为空恰好等价于 `state: 'ok'`。判定只读上面这些字段，不探测、不连接、不读文件。
-它和报告、面板是同一个模块（`lib/diagnosis.js`），三处不会讲三个故事。
+它和报告、面板是同一个模块（`lib/report/report.js`），三处不会讲三个故事。
 
 `notes`：自检的观察结果，**不计入判定**。缺 `rg`、非 UTF-8 locale、watch 上限偏低这类
 事实属于「那台主机就是这样」，不是「这个会话出了事」——它们往往在主机侧改不了，混进
@@ -200,7 +213,7 @@ durationMs / exitCode / timedOut`，以及可选的 `outcomeUnknown`、`refused`
 | `command` | 是 | 远端 shell 命令 |
 | `cwd` | 否 | 远端工作目录 |
 | `timeoutMs` | 否 | 超时毫秒（默认 60000）；`run_in_background` 时忽略 |
-| `run_in_background` | 否 | 作为后台任务启动，立即返回 job id |
+| `run_in_background` | 否 | 作为后台任务启动，立即返回 job id；任务本身**没有时间上限**（`timeoutMs` 不生效），要停只能终止该任务 |
 
 返回 `success`、`exitCode`（整数或 null）、`timedOut`、`stdout`、`stderr`、
 `truncated`、`durationMs`、`error`；后台模式下额外返回 `jobId`，用
@@ -245,15 +258,18 @@ PowerShell），无法驱动远端主机，因此本插件单独提供这个工�
 | `direction` | 是 | `upload`（本机 → 远端）或 `download`（远端 → 本机） |
 | `localPath` | 是 | 本机绝对路径（上传的源 / 下载的目标） |
 | `remotePath` | 是 | 远端绝对路径（上传的目标 / 下载的源） |
-| `recursive` | 否 | 整个目录树，任方向都支持（下载时树内的 symlink 只列出不跟随） |
+| `recursive` | 否 | 整个目录树，任方向都支持（下载时树内的 symlink 只列出不跟随）。走哪条快路由宿主能力决定，见下 |
+| `mode` | 否 | 目录树的传输模式：`packed`（一条 tar 流）、`incremental`（一次身份扫描后只传变化）、`per-file`（逐文件）。省略时自动选：有可用 `tar` → packed，否则 incremental，都不成立才是 per-file。显式请求 `packed` 而宿主没有 `tar` 时**诚实退到 incremental**，不报错 |
 | `exclude` | 否 | 目录树传输要跳过的路径，**两个方向共用**；逗号或换行分隔。裸名匹配任意路径段（`node_modules`），`*` 不跨 `/` 而 `**` 跨，含 `/` 的规则从树根锚定（`build/output`），尾随 `/` 只匹配目录（`tmp/`），`!` 反选且**最后匹配的一条说了算**。不是 `.gitignore`，没有逐目录规则文件 |
 
 返回 `ok`、`bytes`、`files`（递归时）、`skippedFiles`、`skippedLinks`、`error`。
 
+递归传输另外返回 `mode`（这次实际走了哪条快路）与 `skipped`（因身份相同或冲突策略而没搬的成员数）；`verify: true` 在 packed 下比对的是**整个归档**的 SHA-256，结果里 `verified.mode` 为 `'archive'` 并说明这是 archive 级校验。packed 不支持 `resume`，结果用 `resumeSupported: false` 直说。两条快路都不改变原承诺：冲突策略按每个文件判定、`refuse` 在任何字节之前失败、`../` 成员整体中止、成员上限 20000 与解包字节上限 4 GiB 都是转移前拒绝、暂存无论成败都删除。
+
 上传**先写同级暂存名再 rename 发布**：目标文件在被替换之前，读到的始终是旧
 内容或完整新内容，不会是半截文件。上传失败会清掉暂存文件并保留目标原内容。
 下载读至 EOF 而非依赖 stat 时的长度，因此传输期间变长的文件会被完整取回。
-单文件上限 1 GiB，**对工具与浏览器两条路由是同一个数**（`transfer.js` 导出、`routes.js`
+单文件上限 1 GiB，**对工具与浏览器两条路由是同一个数**（`transfer.js` 导出、`routes/transfers.js`
 引用；超限回答 413 而不是 500）。
 
 上传的落点与 `write` 工具受**同一套**围栏约束，且在任何字节发出之前判定：
@@ -272,6 +288,20 @@ PowerShell），无法驱动远端主机，因此本插件单独提供这个工�
 `roots` 未提供时围栏跳过：那意味着调用方无法回答「本部署服务哪些目录」，此时按
 纯字节搬运对待（单元测试用的就是这一形态）；生产调用方（工具与浏览器上传路由）都
 传 `router.roots`。
+
+下载同样受沙箱模式约束——它写的是**本机**，走 `node:fs`，不经过 `ctx.fs`，所以宿主
+sandbox 拦不到它，必须由工具自己判：
+
+| 模式 | 允许的下载落点 |
+| --- | --- |
+| `read-only` | 一律拒绝（在此之前 `read-only` 会话可把远端文件落到本机任意路径） |
+| `workspace-write` | 本机临时目录，或会话自己的**本地**工作区根；远端会话没有本地根，因此只允许临时目录 |
+| `danger-full-access` | 任意可写路径 |
+| 读不懂的模式 / 策略解析失败 | 拒绝（fail closed，文案说明这不是切换模式能修的） |
+
+被拒时文件与目录都不会创建（判定在任何字节发出之前）。要落到别处，先下到临时目录，
+或把会话切到 `danger-full-access`。面板的 `/transfer`、`/download` 不受此约束——那里
+的模式管的是 agent，不是用户。
 
 浏览器端另有 `GET /download?alias=&path=` 流式路由：文件选择对话框里每个文件行
 有下载按钮，走这条路由把字节直接写进响应（不是 JSON），交给浏览器保存。它自行
@@ -338,12 +368,15 @@ redirect URI），需要一并放行 localhost。
 - 错误语义与 `ctx.fs` 同一套（`FS_*` 码，另加远端专用的 `FS_OUTSIDE_WORKSPACE`），
   写入围栏对工具触发的写同样生效；`read-only` 会话会拒绝远端 `write` / `edit`
   （`FS_SANDBOX_DENIED`），`ssh_workspace_transfer` 的**上传同样是写入**，也受该模式约束
-  （工具自己从会话解析 `sandboxPolicy`，因为它不经 `ctx.fs`）；下载只读远端、写本机，
-  因此在 `read-only` 下照常可用；
+  （工具自己从会话解析 `sandboxPolicy`，因为它不经 `ctx.fs`）；下载**也**受模式约束，
+  因为它要写本机：`read-only` 与读不懂的模式拒绝，`workspace-write` 只允许本机临时目录
+  或会话自己的本地工作区根（远端会话没有本地根，所以是临时目录），
+  `danger-full-access` 才放开；面板的 `/transfer`、`/download` 不受影响——模式管 agent，
+  不管用户；
 - **命令执行同样受模式约束**：`ssh_workspace_exec`、`ssh_workspace_shell` 在 `read-only`
   下直接拒绝（返回 `success: false` / `ok: false`，文案自述原因与出路），因为本机沙箱跨不过
   SSH，没有可用的围栏手段。`ssh_workspace_shell` 的 `close: true` 不受限——关闭不改变远端任何东西。
-  这三处与 `write` / `edit` / 上传共用 `lib/mode-gate.js` 的判定，不会各自漂移；
+  这三处与 `write` / `edit` / 上传共用 `lib/core/mode-gate.js` 的判定，不会各自漂移；
 - glob / grep 在远端工作区调用**远端主机的 ripgrep**（需远端已安装 `rg`，
   缺失时命令以退出码 127 失败并附安装提示）；工作区变更追踪用**远端 git**
   （未安装时该功能自动降级，不阻断会话）。本地工作区不受影响。

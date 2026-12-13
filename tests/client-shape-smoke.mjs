@@ -19,6 +19,9 @@ import { fileURLToPath } from 'node:url'
 // the harness is shared with `archive-smoke` so the two suites cannot describe
 // two different implementations.
 import { makeToastDom } from './support/toast-dom.mjs'
+import { routeSource } from './support/route-source.mjs'
+import { clientPartSource, clientSource } from './support/client-source.mjs'
+import { compareClientMap } from '../scripts/client-map.mjs'
 
 const here = path.dirname(fileURLToPath(import.meta.url))
 const packageRoot = path.resolve(here, '..')
@@ -122,23 +125,33 @@ if (typeof clientRel === 'string' && existsSync(path.join(packageRoot, clientRel
 
 console.log('\n[host half]')
 check('lib/index.js exists', existsSync(path.join(packageRoot, 'lib/index.js')))
-check('lib/client.js is excluded from the host entry points',
-  pkg.exports?.['.']?.default !== './lib/client.js', JSON.stringify(pkg.exports?.['.']))
+check('the browser bundle is excluded from the host entry points',
+  pkg.exports?.['.']?.default !== pkg.exports?.['./client']?.default, JSON.stringify(pkg.exports?.['.']))
 
 console.log('\n[five-row list cap]')
 // Each long list is a scrolling viewport, not a truncation: dropping rows
 // would hide a row's controls (a tunnel you cannot see is one you cannot turn
-// off). The sections the cap applies to are pinned here, because losing
+// off). The four sections the cap applies to are pinned here, because losing
 // one of the wrappers silently brings back a panel that scrolls for pages.
 if (typeof clientRel === 'string' && existsSync(path.join(packageRoot, clientRel))) {
-  const client = readFileSync(path.join(packageRoot, clientRel), 'utf8')
+  const client = clientSource(packageRoot)
   check('LIST_CAP is 5', /const LIST_CAP = 5\b/.test(client))
   check('CappedList is defined', /function CappedList \(/.test(client))
   const capped = (client.match(/jsx\(CappedList, \{/g) ?? []).length
-  const cappedClasses = ['sshwsp-hosts', 'sshwsp-forwards', 'sshwsp-check', 'sshwsp-audit']
-  check('every list section is capped (hosts, forwards, self-check, audit)', capped >= cappedClasses.length, `found ${capped} wrappers`)
-  const uncapped = cappedClasses.filter(className => !client.includes(`className: '${className}'`))
-  check('the sections that must be capped still are', uncapped.length === 0, JSON.stringify(uncapped))
+  // The four original sections (hosts, forwards, mounted, detached) plus the
+  // two the Future work added (self-check, command audit). The assertion is a
+  // FLOOR rather than an exact count: adding a section is not a regression,
+  // while dropping the cap from one is — so the meaningful check is that every
+  // list-like section goes through CappedList at all, which the named list below
+  // makes explicit.
+  check('every list section is capped (hosts, forwards, mounted, detached, self-check, audit)', capped >= 6, `found ${capped} wrappers`)
+  // Matched as a PREFIX, not the whole attribute: a section may carry extra
+  // classes (`sshwsp-audit-full` puts the table inside its box), and an exact
+  // match would then read a present section as a missing one.
+  const cappedClasses = ['sshwsp-hosts', 'sshwsp-forwards', 'sshwsp-mounts', 'sshwsp-check', 'sshwsp-audit']
+  check('the sections that must be capped still are',
+    cappedClasses.every(className => client.includes(`className: '${className}`)),
+    JSON.stringify(cappedClasses.filter(className => !client.includes(`className: '${className}`))))
   check('the cap is measured, not assumed from a fixed row height',
     /getBoundingClientRect\(\)\.height/.test(client) && !/LIST_CAP \* \d+px/.test(client))
   check('a short list renders without a reserved scrollbar slot',
@@ -146,7 +159,7 @@ if (typeof clientRel === 'string' && existsSync(path.join(packageRoot, clientRel
     'an unconditional overflow-y reserves a gutter on lists that never scroll')
   check('overflow scrolls only once capped', /\.sshwsp-cap-scroll \{[^}]*overflow-y: auto/.test(client))
   check('capped rows drop their own bottom margin (flex does not collapse it)',
-    /\.sshwsp-cap > \.sshwsp-mount \{ margin-bottom: 0; \}/.test(client))
+    /\.sshwsp-cap > \.sshwsp-card, \.sshwsp-cap > \.sshwsp-mount \{ margin-bottom: 0; \}/.test(client))
 }
 
 console.log('\n[stylesheet covers the classes the bundle renders]')
@@ -157,10 +170,10 @@ console.log('\n[stylesheet covers the classes the bundle renders]')
 // no test compared what the bundle renders against what the sheet declares.
 // Each entry below is a class the panel depends on for MEANING, not decoration.
 if (typeof clientRel === 'string' && existsSync(path.join(packageRoot, clientRel))) {
-  const client = readFileSync(path.join(packageRoot, clientRel), 'utf8')
-  for (const className of ['sshwsp-empty', 'sshwsp-mount', 'sshwsp-mount-path', 'sshwsp-entry-meta', 'sshwsp-btn', 'sshwsp-input', 'sshwsp-check']) {
+  const client = clientSource(packageRoot)
+  for (const className of ['sshwsp-empty', 'sshwsp-mount', 'sshwsp-mount-path', 'sshwsp-entry-meta', 'sshwsp-btn', 'sshwsp-input', 'sshwsp-mount-off', 'sshwsp-check']) {
     // Rendered either as its own class token or inside a multi-class list
-    // ("sshwsp-mount sshwsp-forward-row"); the declaration is what this pins.
+    // ("sshwsp-mount sshwsp-mount-off"); the declaration is what this pins.
     check(`.${className} is rendered and declared`,
       client.includes(className) && new RegExp(`\\.${className}\\s*[,{]`).test(client),
       'used in the UI but missing from the injected stylesheet')
@@ -169,41 +182,34 @@ if (typeof clientRel === 'string' && existsSync(path.join(packageRoot, clientRel
   check('the client bundle is inspectable for declared classes', false, 'bundle missing')
 }
 
-console.log('\n[detached rows refuse interaction, not just attention]')
-// A detached workspace's row must not only LOOK off — its buttons must stop
-// responding. The mark alone is decoration; the pointer-events rule is what
-// actually refuses the click, and it is easy to delete without noticing because
-// the row still renders, merely greyed.
+console.log('\n[detached rows are dimmed, never disabled]')
+// Detach is a STATE, not a lock. The row dims so the state is visible, and
+// every click still reaches DSH: the session opens, the row actions fire, and
+// whatever the host refuses reports itself where the user is looking. The
+// assertions below pin that down by their ABSENCE — an earlier version paired
+// the dimming with pointer-events and `inert`, which silently made the sidebar
+// swallow clicks, and a failure like that is felt by the user long before it is
+// seen by anyone reading the code.
 if (typeof clientRel === 'string' && existsSync(path.join(packageRoot, clientRel))) {
-  const client = readFileSync(path.join(packageRoot, clientRel), 'utf8')
-  check('a detached row declares its actions inert',
-    /\[data-sshwsp-disabled="1"\]\s+button[^{]*\{[^}]*pointer-events:\s*none/.test(client),
-    'a greyed row whose buttons still fire is a lie the user only discovers by clicking')
-  check('...and the selector is generic, because those buttons belong to DSH',
-    client.includes('[data-sshwsp-disabled="1"] button'),
-    'naming our own class here would miss the sidebar row entirely')
-  // The workspace HEADER must stay clickable: expanding it is how the sessions
-  // a `detach` deliberately keeps stay reachable. Its own rule must therefore
-  // not carry pointer-events. The session rows inside it are the opposite case
-  // — the row IS the control that opens the session — and they are scoped by
-  // the row key so the two can never be confused for one another.
-  check('...while the workspace header itself stays clickable, so its group expands',
-    !/(^|,)\s*\[data-sshwsp-disabled="1"\]\s*\{[^}]*pointer-events:\s*none/m.test(client),
-    'disabling the header would hide which sessions the detach kept')
-  check('...but a detached workspace\'s session rows are fully unreachable',
-    /\[data-row-key\^="session:"\]\[data-sshwsp-disabled="1"\]\s*\{[^}]*pointer-events:\s*none/.test(client),
-    'the row is the control that opens the session; dimming only its buttons leaves that action live')
-
-  // CSS alone is not enough: `pointer-events: none` blocks the mouse but a row
-  // reached with Tab still fires its actions on Enter. The keyboard path needs
-  // `inert`, and the undo has to restore what was there rather than assuming
-  // nothing was — DSH may have set its own tabindex or aria-disabled.
-  check('the detached row also removes its buttons from the tab order',
-    client.includes("control.setAttribute('inert', '')") && client.includes("control.setAttribute('tabindex', '-1')"),
-    'a keyboard user could still trigger a disabled action')
-  check('the undo remembers what it overwrote',
-    client.includes('sshwspInertPrior') && /if \(was === null\) control\.removeAttribute\(name\)/.test(client),
-    'blindly removing attributes would delete values DSH set itself')
+  const client = clientSource(packageRoot)
+  check('a detached row is dimmed',
+    /\[data-sshwsp-disabled="1"\]\s*\{[^}]*opacity/.test(client),
+    'without the dimming the state is invisible and the attribute is pointless')
+  check('...but nothing under the mark takes the pointer away',
+    !/\[data-sshwsp-disabled="1"\][^{]*\{[^}]*pointer-events/.test(client),
+    'pointer-events: none is the exact rule that made the row unclickable')
+  check('...including the session rows the mark reaches',
+    !/\[data-row-key\^="session:"\]\[data-sshwsp-disabled="1"\]\s*\{[^}]*pointer-events/.test(client),
+    'a session row is the control that opens the session; blocking it blocks the feature')
+  // CSS alone never covered the keyboard: `inert` plus a forced tabindex did,
+  // and the pair is easy to reintroduce "for consistency". Both must stay gone,
+  // because either one alone is enough to make a focusable row unreachable.
+  check('...and the mark script writes no inert/tabindex of its own',
+    !/data-sshwsp-selfinert|data-sshwsp-inert|sshwspSelfInertPrior|sshwspInertPrior/.test(client),
+    'an inert row cannot be focused or clicked, whatever the stylesheet says')
+  check('the mark is still just one attribute, set and cleared',
+    client.includes("setAttribute('data-sshwsp-disabled', '1')") && client.includes("removeAttribute('data-sshwsp-disabled')"),
+    'the whole treatment rides on this one attribute; both directions must exist or a re-enable never clears')
 }
 
 console.log('\n[detached workspaces mark their sessions, not just their header]')
@@ -214,15 +220,20 @@ console.log('\n[detached workspaces mark their sessions, not just their header]'
 // This runs the real collector rather than grepping for a string, because the
 // bug was a missing assignment, not a missing name.
 if (typeof clientRel === 'string' && existsSync(path.join(packageRoot, clientRel))) {
-  const client = readFileSync(path.join(packageRoot, clientRel), 'utf8')
+  const client = clientSource(packageRoot)
   const start = client.indexOf('function collectRemoteWorkspaces')
+  // The collector keeps the session→alias index in a module-level map (the
+  // document renderer needs it to build byte URLs), so the slice has to begin
+  // at that declaration or the lifted function closes over nothing.
+  const sliceStart = client.lastIndexOf('const sessionAliases', start)
   const end = client.indexOf('/** Update the mark source', start)
+  const from = sliceStart === -1 ? start : sliceStart
   check('the collector is extractable for a behaviour test', start !== -1 && end > start, 'collector not found')
   if (start !== -1 && end > start) {
     const sandbox = { remoteMarks: {}, knownDisabledPaths: new Set() }
     const factory = new Function('remoteMarks', 'knownDisabledPaths',
-      `${client.slice(start, end)}; return collectRemoteWorkspaces;`)
-    const collect = factory(sandbox.remoteMarks, sandbox.knownDisabledPaths)
+      `${client.slice(from, end)}; return collectRemoteWorkspaces;`)
+    const collect = factory(sandbox.remoteMarks, sandbox.knownDisabledPaths, sandbox.knownDisabledPaths)
     collect([
       { id: 'ws-off', path: 'ssh://box/srv/off', title: 'off', sessionIds: ['s1', 's2'] },
       { id: 'ws-on', path: 'ssh://box/srv/on', title: 'on', sessionIds: ['s3'] },
@@ -247,31 +258,62 @@ console.log('\n[a local workspace that shares a remote title keeps its own icon]
 // mounted from a host. Matching on the title alone swapped the LOCAL row's
 // folder for the remote mark (and, for a detached workspace, made it inert).
 if (typeof clientRel === 'string' && existsSync(path.join(packageRoot, clientRel))) {
-  const client = readFileSync(path.join(packageRoot, clientRel), 'utf8')
+  const client = clientSource(packageRoot)
   const start = client.indexOf('function collectRemoteWorkspaces')
   const end = client.indexOf('/** Update the mark source', start)
   const rulesEnd = client.indexOf('/** Fetch /status once', end)
+  const sliceStart = client.lastIndexOf('const sessionAliases', start)
+  const from = sliceStart === -1 ? start : sliceStart
   check('the mark identity code is extractable', start !== -1 && end > start && rulesEnd > end, 'marks block not found')
   if (start !== -1 && end > start && rulesEnd > end) {
     const sandbox = {
       remoteMarks: { ids: new Set(), titles: new Set(), localTitles: new Set(), titlesSettled: false, disabledIds: new Set(), disabledTitles: new Set(), disabledSessionIds: new Set() },
       knownDisabledPaths: new Set(),
+      knownDisabledHosts: new Set(),
     }
     const factory = new Function('remoteMarks', 'knownDisabledPaths',
-      `${client.slice(start, rulesEnd)}; return { collectRemoteWorkspaces, remoteTitleMatch, detachedTitleMatch }`)
-    const marks = factory(sandbox.remoteMarks, sandbox.knownDisabledPaths)
+      `${client.slice(from, rulesEnd)}; return { collectRemoteWorkspaces, remoteTitleMatch, detachedTitleMatch }`)
+    const marks = factory(sandbox.remoteMarks, sandbox.knownDisabledPaths, sandbox.knownDisabledPaths)
+
+    // A switched-off host is reported once, with its sessions; the live
+    // workspace re-read that follows every pass carries no `sessionIds`, and
+    // the panel never re-reports the switch. The dimming has to survive that.
+    check('a switched-off host keeps its workspaces and sessions dimmed across the re-read', (() => {
+      const own = { remoteMarks: { ids: new Set(), titles: new Set(), localTitles: new Set(), titlesSettled: false, disabledIds: new Set(), disabledTitles: new Set(), disabledSessionIds: new Set() }, knownDisabledPaths: new Set() }
+      const collector = new Function('remoteMarks', 'knownDisabledPaths',
+        `${client.slice(from, rulesEnd)}; return { collectRemoteWorkspaces }`)(own.remoteMarks, own.knownDisabledPaths)
+      collector.collectRemoteWorkspaces([
+        { workspaceId: 'w-box', path: 'ssh://box/srv/a', title: 'a', sessionIds: ['s-a', 's-b'] },
+      ], [], true, ['box'])
+      const reported = own.remoteMarks.hostOffIds.has('w-box') && own.remoteMarks.hostOffSessionIds.has('s-a')
+      // The live store: same rows, no sessionIds, no host argument.
+      collector.collectRemoteWorkspaces([{ workspaceId: 'w-box', path: 'ssh://box/srv/a', title: 'a' }], [], true)
+      return reported &&
+        own.remoteMarks.hostOffIds.has('w-box') &&
+        own.remoteMarks.hostOffSessionIds.has('s-a') &&
+        own.remoteMarks.hostOffSessionIds.has('s-b')
+    })(), 'the live store re-read has no opinion about the switch')
+    // Switching it back on means an empty report, and that must clear everything.
+    check('an empty host report clears the dimming again', (() => {
+      const own = { remoteMarks: { ids: new Set(), titles: new Set(), localTitles: new Set(), titlesSettled: false, disabledIds: new Set(), disabledTitles: new Set(), disabledSessionIds: new Set() }, knownDisabledPaths: new Set() }
+      const collector = new Function('remoteMarks', 'knownDisabledPaths',
+        `${client.slice(from, rulesEnd)}; return { collectRemoteWorkspaces }`)(own.remoteMarks, own.knownDisabledPaths)
+      collector.collectRemoteWorkspaces([{ workspaceId: 'w-box', path: 'ssh://box/srv/a', title: 'a', sessionIds: ['s-a'] }], [], true, ['box'])
+      collector.collectRemoteWorkspaces([{ workspaceId: 'w-box', path: 'ssh://box/srv/a', title: 'a', sessionIds: ['s-a'] }], [], true, [])
+      return own.remoteMarks.hostOffIds.size === 0 && own.remoteMarks.hostOffSessionIds.size === 0
+    })(), 'switching the host on is the one thing that may un-dim its rows')
 
     const registry = [
       { workspaceId: 'w-local', path: 'F:/GitHub/dsh-ssh-workspace', title: 'dsh-ssh-workspace' },
-      { workspaceId: 'w-remote', path: 'ssh://qiyk/home/qiyk/test/dsh-ssh-workspace', title: 'dsh-ssh-workspace' },
-      { workspaceId: 'w-only-remote', path: 'ssh://word/srv/site', title: 'soxtastic_ssh' },
+      { workspaceId: 'w-remote', path: 'ssh://dev/home/dev/test/dsh-ssh-workspace', title: 'dsh-ssh-workspace' },
+      { workspaceId: 'w-only-remote', path: 'ssh://web/srv/site', title: 'blog' },
 ]
     // The remote-only reply lands first, exactly as the panel's /status fetch does.
     marks.collectRemoteWorkspaces(registry.filter(item => item.path.startsWith('ssh://')), [])
     check('a remote-only reply cannot mark a title yet: it cannot rule out a local twin',
       marks.remoteTitleMatch('dsh-ssh-workspace') === false,
       'titles are only provable from the complete list')
-    marks.collectRemoteWorkspaces(registry, ['ssh://word/srv/site'], true)
+    marks.collectRemoteWorkspaces(registry, ['ssh://web/srv/site'], true)
     check('the complete list settles the title rule', sandbox.remoteMarks.titlesSettled === true)
     check('a title BOTH sides use identifies neither row',
       marks.remoteTitleMatch('dsh-ssh-workspace') === false,
@@ -279,10 +321,10 @@ if (typeof clientRel === 'string' && existsSync(path.join(packageRoot, clientRel
     check('...the same title cannot grey a local row either',
       marks.detachedTitleMatch('dsh-ssh-workspace') === false)
     check('a title only a remote workspace uses still marks',
-      marks.remoteTitleMatch('soxtastic_ssh') === true,
+      marks.remoteTitleMatch('blog') === true,
       'a genuinely remote row lost its mark')
     check('...and greys when that workspace is detached',
-      marks.detachedTitleMatch('soxtastic_ssh') === true)
+      marks.detachedTitleMatch('blog') === true)
     check('a basename spelling counts as a claim on both sides',
       marks.remoteTitleMatch('site') === true && marks.remoteTitleMatch('dsh-ssh-workspace') === false)
     check('an unknown title never matches', marks.remoteTitleMatch('') === false && marks.remoteTitleMatch('nope') === false)
@@ -294,8 +336,8 @@ if (typeof clientRel === 'string' && existsSync(path.join(packageRoot, clientRel
     check('settling is monotonic: a second complete read keeps the rule on',
       (() => {
         marks.collectRemoteWorkspaces(registry, [], true)
-        return marks.remoteTitleMatch('soxtastic_ssh') === true &&
-          marks.detachedTitleMatch('soxtastic_ssh') === false &&
+        return marks.remoteTitleMatch('blog') === true &&
+          marks.detachedTitleMatch('blog') === false &&
           marks.remoteTitleMatch('dsh-ssh-workspace') === false
       })(),
       'a later read with no detach dropped the remote-only title claim')
@@ -305,16 +347,16 @@ if (typeof clientRel === 'string' && existsSync(path.join(packageRoot, clientRel
     // assertions above already settled this one.
     const boot = { remoteMarks: { ids: new Set(), titles: new Set(), localTitles: new Set(), titlesSettled: false, disabledIds: new Set(), disabledTitles: new Set(), disabledSessionIds: new Set() }, knownDisabledPaths: new Set() }
     const bootMarks = new Function('remoteMarks', 'knownDisabledPaths',
-      `${client.slice(start, rulesEnd)}; return { collectRemoteWorkspaces, remoteTitleMatch, detachedTitleMatch }`)(boot.remoteMarks, boot.knownDisabledPaths)
-    bootMarks.collectRemoteWorkspaces(registry.filter(item => item.path.startsWith('ssh://')), ['ssh://word/srv/site'])
+      `${client.slice(from, rulesEnd)}; return { collectRemoteWorkspaces, remoteTitleMatch, detachedTitleMatch }`)(boot.remoteMarks, boot.knownDisabledPaths, boot.knownDisabledPaths)
+    bootMarks.collectRemoteWorkspaces(registry.filter(item => item.path.startsWith('ssh://')), ['ssh://web/srv/site'])
     check('an unsettled rule stays silent even for a remote-only title',
-      bootMarks.remoteTitleMatch('soxtastic_ssh') === false && bootMarks.detachedTitleMatch('soxtastic_ssh') === false,
+      bootMarks.remoteTitleMatch('blog') === false && bootMarks.detachedTitleMatch('blog') === false,
       'the /status fallback marked a title it could not prove')
     check('...while the id rule still works, because a path is not a guess',
       boot.remoteMarks.ids.has('w-remote') && boot.remoteMarks.disabledIds.has('w-only-remote'))
-    bootMarks.collectRemoteWorkspaces(registry, ['ssh://word/srv/site'], true)
+    bootMarks.collectRemoteWorkspaces(registry, ['ssh://web/srv/site'], true)
     check('...and the very same titles mark once a complete read settles them',
-      bootMarks.remoteTitleMatch('soxtastic_ssh') === true && bootMarks.detachedTitleMatch('soxtastic_ssh') === true)
+      bootMarks.remoteTitleMatch('blog') === true && bootMarks.detachedTitleMatch('blog') === true)
     // The three mark sites are DOM decoration that this suite cannot run, so
     // pin the rule each must call. A row matching on its title alone would
     // re-open the collision on the one surface that actually had an id.
@@ -328,32 +370,32 @@ if (typeof clientRel === 'string' && existsSync(path.join(packageRoot, clientRel
       'the row greys on the raw disabled-title set')
     // A detached remote workspace can share its title with a local checkout
     // exactly like a live one can — the real /status reply carries
-    // ssh://qiyk/tmp/dsh-ssh-workspace-acceptance beside this very repo. If the
+    // ssh://dev/tmp/dsh-ssh-workspace-acceptance beside this very repo. If the
     // detach rule keeps only its remote half, that local row goes inert.
     const twin = { remoteMarks: { ids: new Set(), titles: new Set(), localTitles: new Set(), titlesSettled: false, disabledIds: new Set(), disabledTitles: new Set(), disabledSessionIds: new Set() }, knownDisabledPaths: new Set() }
     const twinMarks = new Function('remoteMarks', 'knownDisabledPaths',
-      `${client.slice(start, rulesEnd)}; return { collectRemoteWorkspaces, remoteTitleMatch, detachedTitleMatch }`)(twin.remoteMarks, twin.knownDisabledPaths)
-    const detachedPaths = ['ssh://qiyk/tmp/dsh-ssh-workspace', 'ssh://qiyk/tmp/soxtastic_ssh-acceptance']
+      `${client.slice(from, rulesEnd)}; return { collectRemoteWorkspaces, remoteTitleMatch, detachedTitleMatch }`)(twin.remoteMarks, twin.knownDisabledPaths)
+    const detachedPaths = ['ssh://dev/tmp/dsh-ssh-workspace', 'ssh://dev/tmp/blog-acceptance']
     twinMarks.collectRemoteWorkspaces([
       { workspaceId: 'w-local', path: 'F:/GitHub/dsh-ssh-workspace', title: 'dsh-ssh-workspace' },
-      { workspaceId: 'w-twin', path: 'ssh://qiyk/tmp/dsh-ssh-workspace', title: 'dsh-ssh-workspace' },
-      { workspaceId: 'w-detached', path: 'ssh://qiyk/tmp/soxtastic_ssh-acceptance', title: 'soxtastic_ssh-acceptance' },
+      { workspaceId: 'w-twin', path: 'ssh://dev/tmp/dsh-ssh-workspace', title: 'dsh-ssh-workspace' },
+      { workspaceId: 'w-detached', path: 'ssh://dev/tmp/blog-acceptance', title: 'blog-acceptance' },
     ], detachedPaths, true)
     check('a DETACHED remote row sharing a local title does not grey the local row',
       twinMarks.detachedTitleMatch('dsh-ssh-workspace') === false,
       'the detach rule kept only its remote half')
     check('...while a detached title no local workspace uses still greys',
-      twinMarks.detachedTitleMatch('soxtastic_ssh-acceptance') === true,
+      twinMarks.detachedTitleMatch('blog-acceptance') === true,
       'a genuinely detached row lost its grey')
 
     // The local branch must not fall through into remote identity when the list
     // is partial: that is exactly what the /status fallback is.
     const mixed = { remoteMarks: { ids: new Set(), titles: new Set(), localTitles: new Set(), titlesSettled: false, disabledIds: new Set(), disabledTitles: new Set(), disabledSessionIds: new Set() }, knownDisabledPaths: new Set() }
     const mixedMarks = new Function('remoteMarks', 'knownDisabledPaths',
-      `${client.slice(start, rulesEnd)}; return { collectRemoteWorkspaces, remoteTitleMatch, detachedTitleMatch }`)(mixed.remoteMarks, mixed.knownDisabledPaths)
+      `${client.slice(from, rulesEnd)}; return { collectRemoteWorkspaces, remoteTitleMatch, detachedTitleMatch }`)(mixed.remoteMarks, mixed.knownDisabledPaths)
     mixedMarks.collectRemoteWorkspaces([
       { workspaceId: 'w-local-only', path: 'F:/GitHub/other-project', title: 'other-project' },
-      { workspaceId: 'w-remote', path: 'ssh://qiyk/home/qiyk/test/dsh-ssh-workspace', title: 'dsh-ssh-workspace' },
+      { workspaceId: 'w-remote', path: 'ssh://dev/home/dev/test/dsh-ssh-workspace', title: 'dsh-ssh-workspace' },
     ], [], false)
     check('a partial list never promotes a local workspace to remote identity',
       !mixed.remoteMarks.ids.has('w-local-only') && !mixed.remoteMarks.titles.has('other-project'),
@@ -366,17 +408,212 @@ if (typeof clientRel === 'string' && existsSync(path.join(packageRoot, clientRel
   }
 }
 
-console.log('\n[remote workspace panel navigation]')
+console.log('\n[the unmount hint says what unmount does — and where deleting lives]')
+// Unmount and delete are now two buttons, so this hint has exactly one job: say
+// that unmounting keeps everything and stays reversible, and point at the row's
+// other button for the destructive half. It must NOT describe an archive: that
+// branch belonged to the old "unmount with a checkbox" flow, and a leftover
+// sentence about archiving would tell the user unmount might take their sessions
+// when it never does.
 if (typeof clientRel === 'string' && existsSync(path.join(packageRoot, clientRel))) {
-  const client = readFileSync(path.join(packageRoot, clientRel), 'utf8')
-  check('the panel has SSH, port forwarding and settings tabs',
-    client.includes("children: ['ssh', 'forwards', 'settings'].map") && !client.includes("page === 'workspaces'"))
-  check('the selected SSH tab and its connection switch use the blue accent',
-    client.includes('.sshwsp-page-tab-ssh[aria-current="page"] { color: var(--sshwsp-ssh-blue)') &&
-    client.includes('.sshwsp-switch-on { background: var(--sshwsp-ssh-blue)'))
-  check('the host editor scrolls its form without changing the other dialogs',
-    client.includes('.sshwsp-dialog-body.sshwsp-host-editor-body { overflow-y: auto') &&
-    /function HostEditor \([\s\S]*?className: 'sshwsp-dialog-body sshwsp-host-editor-body'/u.test(client))
+  const client = clientSource(packageRoot)
+  const hints = [...client.matchAll(/'mounted\.detachHint': '([^']*)'/g)].map(match => match[1])
+  const [zhHint = '', enHint = ''] = hints
+  check('both locales define the unmount hint', hints.length === 2, `${hints.length} definition(s)`)
+  check('the hint says the record and the sessions are both kept',
+    /保留/.test(zhHint) && /工作区记录/.test(zhHint),
+    zhHint)
+  check('...that the row stays and can be re-enabled',
+    /置灰/.test(zhHint) && /启用/.test(zhHint),
+    zhHint)
+  check('...and points at the row\'s delete for the destructive half',
+    /删除/.test(zhHint),
+    'a hint that only reassures leaves the user guessing where deletion went')
+  // The English hint is asserted on its own text, not on the bundle at large:
+  // "archived" appears in unrelated keys, so a bundle-wide regex would pass even
+  // if this one hint still described the old branch.
+  check('...in English too, so the two locales cannot diverge in meaning',
+    /kept/i.test(enHint) && /re-enabled/i.test(enHint) && /Delete/.test(enHint),
+    enHint)
+  check('...and neither locale still promises an archive on unmount',
+    !/归档/.test(zhHint) && !/archiv/i.test(enHint),
+    'unmount never archives now, so describing it would be a leftover branch')
+  check('the hint is carried by the unmount button',
+    /title: t\('mounted\.detachHint'\),\s*\n\s*onClick: \(\) => \{ setUnmountConfirm\(wsPath\); setDiscardConfirm\(null\) \}/.test(client),
+    'the button that starts the flow lost its explanation')
+  check('...and by the confirm button, which replaces it once armed',
+    /title: t\('mounted\.detachHint'\),\s*\n\s*onClick: \(\) => handleUnmount\(wsPath\)/.test(client),
+    'the tooltip vanishes at the exact moment the click becomes irreversible')
+  // Unmount has no options left: the mode is a constant, and the old state that
+  // let the row choose between detach and deregister must be gone, not merely
+  // unused — a surviving `unmountMode` would be a second way to decide.
+  check('unmount always detaches, with no mode to choose',
+    /body: JSON\.stringify\(\{ workspacePath, mode: 'detach' \}\)/.test(client),
+    'unmount must be the reversible half every time')
+  check('...and the mode state that used to vary it is gone',
+    !/unmountMode/.test(client),
+    'a leftover mode selector is a second, silent answer to the same question')
+  check('the hint is not duplicated as a standing line in the row',
+    !/sshwsp-entry-meta', children: t\('mounted\.detachHint'\)/.test(client),
+    'a second copy of the same sentence drifts from the tooltip')
+  // Unmount cannot delete anything any more, so it must not wear the danger
+  // styling: two adjacent red buttons would tell the user both are destructive
+  // and teach them to distrust the colour that does mark the one that is.
+  check('the reversible half is not painted as the destructive one',
+    /className: 'sshwsp-btn',\s*\n\s*disabled: busy,\s*\n\s*title: t\('mounted\.detachHint'\)/.test(client),
+    'danger styling on a reversible action dilutes the action that is not')
+  check('...while delete keeps it',
+    /className: 'sshwsp-btn sshwsp-btn-danger',\s*\n\s*disabled: busy \|\| \(!discardRecord && !discardSessions\)/.test(client),
+    'the destructive button must be the one that looks destructive')
+}
+
+console.log('\n[a workspace whose host is gone says so before it fails]')
+// Deleting a host does not delete the workspaces registered on it: they stay in
+// both lists and fail later, one operation at a time, with an unknown-alias
+// error that names the alias but not the cause. The red mark is that cause,
+// stated once, where the user is already looking.
+if (typeof clientRel === 'string' && existsSync(path.join(packageRoot, clientRel))) {
+  const client = clientSource(packageRoot)
+  const texts = [...client.matchAll(/'workspace\.hostMissing': '([^']*)'/g)].map(match => match[1])
+  const [zhText = '', enText = ''] = texts
+  check('both locales define the missing-host message', texts.length === 2, `${texts.length} definition(s)`)
+  check('...and it names the host with a placeholder', /\{alias\}/.test(zhText) && /\{alias\}/.test(enText), zhText)
+  check('...saying the workspace cannot connect, not merely that it is greyed',
+    /连不上/.test(zhText) && /cannot connect/i.test(enText), zhText)
+  // The alias must come from the path prefix, never from a substring search:
+  // `ssh://a/b/c` and a host literally named `b` would otherwise collide.
+  check('the alias is parsed out of the ssh:// prefix',
+    /function workspaceAliasOf \(workspacePath\)/.test(client) && /\^ssh:\\\/\\\/\(\[\^\/\]\+\)\\\//.test(client),
+    'guessing the alias by substring would mark the wrong rows')
+  // A listing that could not be read must not be read as "every host is gone":
+  // three separate ways of not knowing, all of which must suppress the mark.
+  check('an unread listing never marks anything',
+    /if \(!listingComplete\) return null/.test(client),
+    'a red mark on every row after one failed fetch is worse than no mark')
+  check('...and the listing counts as read only after a successful fetch',
+    /setHostListingLoaded\(true\)/.test(client) && /const hostListingComplete = hostListingLoaded &&/.test(client),
+    'an empty list is legitimate, so the difference is whether the fetch succeeded')
+  check('...with an unreadable store or skipped entries also suppressing it',
+    /listingGaps\.storeError === undefined && \(listingGaps\.skipped \?\? \[\]\)\.length === 0/.test(client),
+    'a partial listing would turn "could not look" into "it is gone"')
+  // Both lists, because a detached workspace of a deleted host is the one the
+  // user will try to re-enable.
+  const marks = (client.match(/jsx\(MissingHostMark,/g) ?? []).length
+  // A switched-off host dims its rows in the panel's own workspace tab, not
+  // just in DSH's sidebar: the panel is where the switch was flipped, so that
+  // is the one list the user is looking at when they expect the answer.
+  check('the panel dims the workspaces of a switched-off host', [
+    /hosts\.filter\(host => host\.enabled === false\)\.map\(host => host\.alias\)/,
+    /const offHost = offHosts\.has\(workspaceAliasOf\(wsPath\) \?\? ''\)/,
+    /'sshwsp-mount sshwsp-mount-hostoff' : 'sshwsp-mount'/,
+    /data-sshwsp-hostoff/,
+    /t\('hosts\.powerOffBadge'\)/,
+  ].every(pattern => pattern.test(client)), 'the mounted row never learned about the switch')
+  check('the mark is rendered in the mounted list and the detached one', marks === 2, `${marks} use(s)`)
+  check('the mark is an accessible image with a tooltip, not a bare glyph',
+    /role: 'img'/.test(client) && /'aria-label': label/.test(client) && /title: label/.test(client),
+    'a keyboard user gets nothing from a title attribute on a span')
+  check('the badge is red and uses the danger tokens',
+    /\.sshwsp-hostgone \{[^}]*var\(--sshwsp-danger\)/.test(client),
+    'a warning that looks like every other dimmed row will not be seen')
+}
+
+console.log('\n[delete asks two questions, in both lists]')
+// "Unmount" is the reversible half: the record survives, so the row survives and
+// the panel offers Enable. "Delete" is the other half, and it is the only place
+// the two destructive questions are asked — whether the workspace goes, and
+// whether its sessions go with it. Both lists offer it because a workspace the
+// user is done with may be in either one, and the answers must be the same
+// request with the same meaning: mode follows the record box, archiveSessions
+// follows the sessions box, and neither is baked in.
+if (typeof clientRel === 'string' && existsSync(path.join(packageRoot, clientRel))) {
+  const client = clientSource(packageRoot)
+  const hints = [...client.matchAll(/'workspace\.deleteHint': '([^']*)'/g)].map(match => match[1])
+  const [zhHint = '', enHint = ''] = hints
+  check('both locales define the delete hint', hints.length === 2, `${hints.length} definition(s)`)
+  check('the hint says the two boxes decide what happens',
+    /勾选框/.test(zhHint) && /工作区/.test(zhHint) && /会话/.test(zhHint),
+    zhHint)
+  check('...in English too, so neither locale can quietly promise a deletion',
+    /box/i.test(enHint) && /workspace/i.test(enHint) && /sessions/i.test(enHint),
+    enHint)
+  // "Delete the sessions" is an archive, and the checkbox's own tooltip has to
+  // say so: the files stay on disk, DSH has no session-delete API, and a word
+  // that promises unlinking would be a lie the plugin cannot keep.
+  const sessionHints = [...client.matchAll(/'workspace\.deleteSessionsHint': '([^']*)'/g)].map(match => match[1])
+  const [zhSessions = '', enSessions = ''] = sessionHints
+  check('both locales define the sessions hint', sessionHints.length === 2, `${sessionHints.length} definition(s)`)
+  check('the sessions box says ARCHIVE, not delete',
+    /归档/.test(zhSessions) && /不是删文件/.test(zhSessions),
+    zhSessions)
+  check('...in English too',
+    /archiv/i.test(enSessions) && /not deleted/i.test(enSessions),
+    enSessions)
+  // The record box is the irreversible one, so its hint must name Enable.
+  const recordHints = [...client.matchAll(/'workspace\.deleteRecordHint': '([^']*)'/g)].map(match => match[1])
+  const [zhRecord = '', enRecord = ''] = recordHints
+  check('the record box says Enable cannot bring it back',
+    /启用也救不回来/.test(zhRecord) && /Enable cannot bring it back/i.test(enRecord),
+    zhRecord)
+  // Both rows arm, both can be backed out of: a single click that cannot be
+  // undone is one click too few.
+  const armCount = (client.match(/onClick: \(\) => \{\s*\n\s*setDiscardConfirm\(wsPath\)/g) ?? []).length
+  check('both lists arm a confirmation instead of deleting on the first click',
+    armCount === 2,
+    `${armCount} arming button(s)`)
+  const cancelCount = (client.match(/onClick: \(\) => setDiscardConfirm\(null\)/g) ?? []).length
+  check('...and both armed rows can still be backed out of',
+    cancelCount === 2,
+    'an armed row with no cancel turns a misclick into a deletion')
+  // Two boxes, rendered by one component used in two places — one implementation,
+  // so the two lists cannot drift into asking different questions.
+  const choiceUses = (client.match(/jsx\(DiscardChoices, \{/g) ?? []).length
+  check('the same two-box component is used by both lists', choiceUses === 2, `${choiceUses} use(s)`)
+  const boxes = (client.slice(
+    client.indexOf('function DiscardChoices'),
+    client.indexOf('How many rows a section shows', client.indexOf('function DiscardChoices')),
+  ).match(/type: 'checkbox'/g) ?? []).length
+  check('...and it renders exactly the two checkboxes', boxes === 2, `${boxes} checkbox(es)`)
+  check('both boxes start ticked, because that is what "delete" means',
+    (client.match(/setDiscardRecord\(true\)[;\s]+setDiscardSessions\(true\)/g) ?? []).length === 2,
+    'one list arming with different defaults is a different action')
+  check('with both cleared there is nothing to do, so confirm is disabled',
+    (client.match(/disabled: busy \|\| \(!discardRecord && !discardSessions\)/g) ?? []).length === 2,
+    'a confirm button that quietly does one of the two is the bug this prevents')
+  // The request: the record box picks the mode, the sessions box picks archiving.
+  // Asserted as a pair so a refactor cannot wire one box to the other's field.
+  check('the record box picks deregister or detach',
+    /mode: record === true \? 'deregister' : 'detach'/.test(client),
+    'a fixed mode would make one of the two boxes a decoration')
+  check('...and the sessions box picks archiving, independently',
+    /archiveSessions: sessions === true/.test(client),
+    'keeping a workspace but clearing its sessions is a real answer')
+  check('deleting reuses the unmount endpoint, not a second route',
+    /API\.unmount/.test(client) && !/API\.discard|API\.deleteWorkspace/.test(client),
+    'a second endpoint would be a second set of semantics to keep in step')
+  // Three outcomes, and the toast must not claim sessions were archived when the
+  // user cleared that box.
+  check('the success toast reports how many sessions were archived',
+    /t\('workspace\.deleteOk'\)\.replace\('\{n\}', archived\)/.test(client),
+    'the user needs to know the action touched sessions at all')
+  check('...and has a separate message when the sessions were kept',
+    /t\('workspace\.deleteOkKeepSessions'\)/.test(client),
+    'one message for both answers would report an archive that did not happen')
+  check('a failed delete offers no retry, because it can partially succeed',
+    /toastError\(t\('workspace\.deleteFail'\), result\.error, 'SSHWSP-E-DISCARD'\)/.test(client),
+    'replaying a half-finished deregister is not a repeat of one action')
+  check('the disabled row still offers Enable alongside Delete',
+    /onClick: \(\) => handleEnable\(wsPath\)/.test(client) && /children: t\('workspace\.delete'\)/.test(client),
+    'delete must not have replaced the reversible action')
+  check('the mounted row offers both, so neither half is hidden',
+    /children: t\('mounted\.unmount'\)/.test(client) && /children: t\('workspace\.delete'\)/.test(client),
+    'a mounted workspace is exactly the one that may need deleting')
+  // Two boxes plus two buttons are wider than a narrow panel row, so the row must
+  // be allowed to wrap: squeezing the confirm button out of view hides the very
+  // click this flow exists to make explicit.
+  check('...and the armed row wraps instead of pushing a button out of view',
+    /\.sshwsp-mount \{[^}]*flex-wrap: wrap/.test(client),
+    'a row that cannot wrap clips the confirm button in a narrow panel')
 }
 
 console.log('\n[a deliberate disconnect looks like closing the tunnel by hand]')
@@ -387,7 +624,7 @@ console.log('\n[a deliberate disconnect looks like closing the tunnel by hand]')
 // user asked for. The panel's failure line is driven by the row's `error`, which
 // is set only by the unplanned-drop path.
 if (typeof clientRel === 'string' && existsSync(path.join(packageRoot, clientRel))) {
-  const client = readFileSync(path.join(packageRoot, clientRel), 'utf8')
+  const client = clientSource(packageRoot)
   const toasts = [...client.matchAll(/'hosts\.disconnectOkForwards': '([^']*)'/g)].map(match => match[1])
   const [zhToast = '', enToast = ''] = toasts
   check('both locales define the disconnect-with-forwards toast', toasts.length === 2, `${toasts.length} definition(s)`)
@@ -412,11 +649,19 @@ console.log('\n[the bundles parse]')
 // `node --check` is a parse, not an execution, so it stays dependency-free.
 {
   const { spawnSync } = await import('node:child_process')
+  // Every entry `package.json` names must be checked. Skipping an absent one
+  // would make "the shipped files parse" a claim about whichever subset happens
+  // to be on disk — and the entry most likely to be missing is the one that
+  // moved, which is exactly the one whose syntax error nobody would see.
   const targets = [pkg.main, clientRel, pkg.dsh?.bundle?.patch]
     .filter(entry => typeof entry === 'string' && entry.endsWith('.js'))
+  check('package.json names at least one JavaScript entry', targets.length > 0, JSON.stringify(targets))
   for (const target of targets) {
     const file = path.join(packageRoot, target)
-    if (!existsSync(file)) continue
+    if (!existsSync(file)) {
+      check(`${target} exists`, false, `package.json names ${target} but it is not in the tree`)
+      continue
+    }
     const result = spawnSync(process.execPath, ['--check', file], { encoding: 'utf8' })
     check(`${target} parses`, result.status === 0,
       (result.stderr ?? '').split('\n').find(line => line.trim() !== '') ?? `exit ${result.status}`)
@@ -429,6 +674,35 @@ check('lib/ ships in the tarball', files.includes('lib/'), JSON.stringify(files)
 check('cordis.patch.yml ships in the tarball', files.includes('cordis.patch.yml'), JSON.stringify(files))
 check('tests are not shipped in the tarball', !files.some(entry => String(entry).startsWith('tests')), JSON.stringify(files))
 
+// The icon is metadata, not code: Plugin Manager reads it without activating the
+// plugin, and a missing or malformed one is silently replaced by the panel's
+// default artwork. Nothing else would notice either failure, so it is checked
+// here rather than left to a visual pass.
+console.log('\n[publish whitelist: the plugin icon]')
+const iconField = pkg.icon
+check('package.json names an icon', typeof iconField === 'string' && iconField !== '', String(iconField))
+if (typeof iconField === 'string' && iconField !== '') {
+  const iconFile = path.join(packageRoot, iconField)
+  check('the icon file exists', existsSync(iconFile), iconFile)
+  check('the icon ships in the tarball', files.includes(iconField), JSON.stringify(files))
+  // `files` does not filter a linked checkout, so the tarball assertion above
+  // and this size check are the only things standing between a 300 KiB icon and
+  // a silent fallback in every installed panel.
+  if (existsSync(iconFile)) {
+    const iconBytes = statSync(iconFile).size
+    check('the icon is within the 256 KiB the Host accepts', iconBytes <= 256 * 1024, `${iconBytes} bytes`)
+    const icon = readFileSync(iconFile, 'utf8')
+    // The Host turns the file into a data URL and renders it as an image, so
+    // anything that needs a document to interpret is dead weight at best: a
+    // script or an external reference is a self-containment bug.
+    check('the icon is self-contained SVG geometry',
+      !/<script|<foreignObject|<style|<image|externalResourcesRequired|\son[a-z]+=/iu.test(icon),
+      (icon.match(/<script|<foreignObject|<style|<image|\son[a-z]+=/iu) ?? ['clean'])[0])
+    check('the icon declares the 36-unit frame the artwork rules ask for',
+      /viewBox="0 0 36 36"/u.test(icon), (icon.match(/viewBox="[^"]*"/u) ?? ['none'])[0])
+  }
+}
+
 console.log('\n[a11y: the dialog contract]')
 
 // The dialogs already had Esc, aria-labels on icon buttons and focus rings.
@@ -437,7 +711,7 @@ console.log('\n[a11y: the dialog contract]')
 // returned to the trigger on close, and a trap so Tab cannot walk behind the
 // backdrop into the page.
 {
-  const source = readFileSync(path.join(packageRoot, clientRel), 'utf8')
+  const source = clientSource(packageRoot)
   const count = (re) => (source.match(re) ?? []).length
   check('the shared hook exists once, not per dialog',
     count(/function useDialogA11y /gu) === 1, `${count(/function useDialogA11y /gu)} definition(s)`)
@@ -495,9 +769,9 @@ console.log('\n[a11y: the menu contract]')
 // The index arithmetic is EXTRACTED from the source and executed here rather
 // than grepped for. A grep for `'ArrowDown'` passes whether the wrapping is
 // right or the modulo is wrong — and this repository has already shipped
-// assertions of exactly that kind (see O-14 in docs/optimization-and-future03.md).
+// assertions of exactly that kind (O-14, closed: fake SSH server + tri-state summary).
 {
-  const source = readFileSync(path.join(packageRoot, clientRel), 'utf8')
+  const source = clientSource(packageRoot)
   const count = (re) => (source.match(re) ?? []).length
 
   // The client is a Host factory (`window.__ModuleLoader__.load({...})`), so it
@@ -545,8 +819,9 @@ console.log('\n[a11y: the menu contract]')
     /if \(event\.key === 'Tab'\)/u.test(source) && /closeRef\.current\(\)/u.test(source), 'Tab not handled')
   check('the hook is defined once',
     count(/function useMenuKeyboard /gu) === 1, `${count(/function useMenuKeyboard /gu)} definition(s)`)
-  check('the workspace chooser and host menu are wired to the hook',
-    count(/useMenuKeyboard\(\{/gu) === 2, `${count(/useMenuKeyboard\(\{/gu)} call site(s)`)
+  check('the workspace, SSH host and host picker menus all use the keyboard hook',
+    ['popoverRef', 'menuRef', 'menu'].every(name => source.includes(`const ${name} = useMenuKeyboard({`)),
+    `${count(/useMenuKeyboard\(\{/gu)} call site(s)`)
   // A screen reader announces "item N of M" only when BOTH attributes are
   // present; `role="menu"` alone leaves the count to the reader's guess. The
   // position must be derived from the row's index, not written per item, or it
@@ -569,18 +844,27 @@ console.log('\n[a11y: the menu contract]')
 // other half of O-10, not a cosmetic addition.
 // ---------------------------------------------------------------------------
 {
-  const source = readFileSync(path.join(packageRoot, clientRel), 'utf8')
+  const source = clientSource(packageRoot)
   check('the panel keeps the listing gaps from the hosts response',
-    /setListingGaps\(\{ skipped: data\.skipped \?\? \[\], storeError: data\.storeError \}\)/u.test(source))
-  check('an unreadable store gets its own sentence and displays the reason',
-    /listingGaps\.storeError === undefined \? 'panel\.empty' : 'panel\.storeError'/u.test(source) &&
-      /children: connections\.length > 0 [^\n]+ : listingGaps\.storeError/u.test(source))
-  check('the shared listing notes report the skipped count regardless of the row count',
-    /className: 'sshwsp-listing-notes'[\s\S]{0,800}t\('panel\.skipped', \{ n: listingGaps\.skipped\.length \}\)/u.test(source))
-  check('no Git-only entry bucket survives in the bundle',
-    !/panel\.ignored|listingGaps\.ignored|data\.ignored/u.test(source), 'a removed host-list bucket is still rendered')
-  check('the listing notes have their own style', /\.sshwsp-listing-notes \{/u.test(source))
-
+    /setListingGaps\(\{ skipped: hostsData\.skipped \?\? \[\], storeError: hostsData\.storeError \}\)/u.test(source),
+    'the response gaps are dropped')
+  check('an unreadable store gets its own sentence, not the empty-state one',
+    /listingGaps\.storeError !== undefined \? t\('panel\.storeError'\) : t\('panel\.empty'\)/u.test(source),
+    'store failure rendered as "empty"')
+  check('the store error itself is shown, not just announced',
+    /children: String\(listingGaps\.storeError\)/u.test(source), 'the reason is not displayed')
+  check('skipped entries are counted in the panel',
+    /t\('panel\.skipped'\)\.replace\('\{n\}', String\(listingGaps\.skipped\.length\)\)/u.test(source),
+    'skipped entries invisible')
+  // Gaps must survive a PARTIAL listing too: a host that exists but cannot be
+  // used is exactly the one the user is looking for, and it used to disappear
+  // because the rows that did load rendered over it.
+  const hostsPane = source.slice(source.indexOf('const paneHosts = ['), source.indexOf('const paneWorkspaces = ['))
+  check('the shared listing notes follow both the host rows and empty state',
+    /connections\.length > 0\s*\? jsx\('div'[\s\S]*?sshwsp-connection-empty[\s\S]*?\],\s*\}\),\s*\(listingGaps\.storeError !== undefined \|\| listingGaps\.skipped\.length > 0\) && jsxs\('div'[\s\S]*?sshwsp-listing-notes/u.test(hostsPane),
+    'listing notes are missing or restricted to the empty state')
+  check('the empty-state detail has its own style',
+    /\.sshwsp-empty-detail \{/u.test(source), 'no style for the detail line')
 }
 
 // ---------------------------------------------------------------------------
@@ -593,7 +877,7 @@ console.log('\n[a11y: the menu contract]')
 // verdict arithmetic.
 // ---------------------------------------------------------------------------
 {
-  const source = readFileSync(path.join(packageRoot, clientRel), 'utf8')
+  const source = clientSource(packageRoot)
   check('the panel renders the advisory rows', /\(diagnosis\.notes \?\? \[\]\)\.length > 0/u.test(source),
     'notes are not rendered at all')
   check('...under their own heading', /t\('diagnosis\.notes', \{ n: /u.test(source),
@@ -610,6 +894,16 @@ console.log('\n[a11y: the menu contract]')
     'notes wear a severity badge')
   check('the advisory block has its own style',
     /\.sshwsp-diagnosis-notes \{/u.test(source), 'no style for the advisory block')
+  // A badge takes the colour of what it says: WARN is a warning (yellow), and
+  // red is reserved for the findings whose own text names something broken.
+  // Before this, every WARN finding wore the danger tone, so "needs attention"
+  // and "this is failing" were the same red.
+  check('a finding badge is yellow for a warning and red for a broken thing',
+    /function findingToneOf \(finding\) \{/u.test(source) &&
+      source.includes(String.raw`\bfailed\b|NOT PINNED|could not be saved`) &&
+      /findingToneOf\(finding\) === 'bad' \? 'sshwsp-status-err'/u.test(source) &&
+      /: findingToneOf\(finding\) === 'warn' \? 'sshwsp-status-warn'/u.test(source),
+    'the badge must agree with the report line for the same finding')
 }
 
 // ---------------------------------------------------------------------------
@@ -636,7 +930,7 @@ console.log('\n[a11y: the menu contract]')
 // not the bug that preceded it. The gate itself is pinned in the block above.
 // ---------------------------------------------------------------------------
 {
-  const source = readFileSync(path.join(packageRoot, clientRel), 'utf8')
+  const source = clientSource(packageRoot)
   const flag = source.match(/const SHOW_SELF_CHECK_SECTION = (true|false)/u)
   check('the self-check section has one named switch', flag !== null, 'SHOW_SELF_CHECK_SECTION not found')
   check('...and it is currently OFF', flag !== null && flag[1] === 'false',
@@ -668,15 +962,15 @@ console.log('\n[a11y: the menu contract]')
     /\(diagnosis\.notes \?\? \[\]\)\.length > 0 && jsxs\('details'/u.test(source),
     'the section was the only place these rows were visible')
   check('the on-demand route is still served',
-    /path: ROUTES\.selfCheck/u.test(readFileSync(path.join(packageRoot, 'lib', 'routes.js'), 'utf8')),
+    /path: ROUTES\.selfCheck/u.test(routeSource(packageRoot)),
     'the route behind the button was removed along with the button')
   check('the status tool still reports self-check rows',
-    /selfCheck: probedAliases\(engine\)/u.test(readFileSync(path.join(packageRoot, 'lib', 'tools.js'), 'utf8')),
+    /selfCheck: probedAliases\(engine\)/u.test(readFileSync(path.join(packageRoot, 'lib', 'surface', 'tools.js'), 'utf8')),
     'an agent can no longer ask what a host is missing')
 }
 
 {
-  const source = readFileSync(path.join(packageRoot, clientRel), 'utf8')
+  const source = clientSource(packageRoot)
   const count = (re) => (source.match(re) ?? []).length
 
   // The self-check's rows must come from /status first. `checkReports` is a
@@ -690,7 +984,7 @@ console.log('\n[a11y: the menu contract]')
   // status payload has dropped them — which is the exact regression this line
   // exists to catch.
   {
-    const routesSource = readFileSync(path.join(packageRoot, 'lib', 'routes.js'), 'utf8')
+    const routesSource = routeSource(packageRoot)
     const statusStart = routesSource.indexOf('path: ROUTES.status')
     const statusEnd = routesSource.indexOf('path: ROUTES.selfCheck', statusStart)
     const statusRoute = statusStart >= 0 && statusEnd > statusStart
@@ -766,24 +1060,40 @@ console.log('\n[a11y: the menu contract]')
 // does nothing in the Desktop shell.
 // ---------------------------------------------------------------------------
 if (typeof clientRel === 'string' && existsSync(path.join(packageRoot, clientRel))) {
-  const client = readFileSync(path.join(packageRoot, clientRel), 'utf8')
+  const client = clientSource(packageRoot)
+  // The dialogs moved into their own chunk; these assertions are about them.
+  const dialogs = clientPartSource(packageRoot, 'client.dialogs.js')
 
   // Slice the report section out of the panel so the assertions below cannot be
   // satisfied by an unrelated `window.open` elsewhere in the file. Matched
   // without a trailing line ending: the bundle's line endings are not part of
   // what this pins, and a CRLF checkout would otherwise break the slice.
   const start = client.indexOf('// ---- Diagnostic report')
-  const end = client.indexOf('// ---- Diagnostic report dialog', start)
+  // The pane arrays end just before the return, so the report section runs from
+  // its marker to the next pane marker — the audit pane now sits between the
+  // diagnostics pane and `const panes`, and slicing to that would swallow its
+  // two buttons and count them as this section's.
+  const auditStart = client.indexOf('// ---- The command audit', start)
+  const end = auditStart > start ? auditStart : client.indexOf('const panes = {', start)
   const section = start >= 0 && end > start ? client.slice(start, end) : ''
   const countIn = (re) => (section.match(re) ?? []).length
   check('the report section is locatable', section.length > 0, 'section markers missing')
 
+  // The settings view ends with the About strip, whose links DO open a tab — that is
+  // what an external link is for. The window checks below are about the report, so
+  // they run against the slice up to that marker rather than the whole view.
+  const aboutStart = client.indexOf('// ---- About: the ask and the three exits', start)
+  const reportSection = aboutStart > start ? section.slice(0, aboutStart - start) : section
+
   check('the "open" control is not an anchor with a target window',
-    !/jsx\('a', \{[\s\S]{0,200}?href: API\.supportBundle/u.test(section),
+    !/jsx\('a', \{[\s\S]{0,200}?href: API\.supportBundle/u.test(reportSection),
     'a relative href resolves against dsh-app:// and is denied by the window-open policy')
   check('nothing in the report section opens a window',
-    !/window\.open\(/u.test(section) && !/target: '_blank'/u.test(section),
+    !/window\.open\(/u.test(reportSection) && !/target: '_blank'/u.test(reportSection),
     'a new window cannot carry the Host session and cannot be admitted by the Desktop shell')
+  check('...and the only place the settings view opens a tab is the About links',
+    (section.match(/target: '_blank'/gu) ?? []).length === (aboutStart > start ? 2 : 0),
+    'a stray target=_blank sits outside the About strip')
   check('the report section renders the open control as a single button',
     countIn(/jsx\('button', \{/gu) === 1,
     `${countIn(/jsx\('button', \{/gu)} button(s) — copy moved into the dialog`)
@@ -793,20 +1103,35 @@ if (typeof clientRel === 'string' && existsSync(path.join(packageRoot, clientRel
   check('a report dialog component exists',
     /function ReportDialog \(\{ text, onClose, onCopy, t \}\) \{/u.test(client), 'ReportDialog not defined')
   check('the panel mounts it from fetched text, not from a URL',
-    /reportText !== null && jsx\(ReportDialog, \{/u.test(client), 'dialog not mounted')
+    /reportText !== null && jsx\(DialogSlot, \{[\s\S]{0,120}?component: ReportDialog/u.test(client), 'dialog not mounted')
   check('the report text comes from a fetch of the route',
     /await fetch\(API\.supportBundle\)/u.test(client), 'no fetch of the report route')
-  check('the dialog shows the text in a read-only, selectable field',
-    /readOnly: true/u.test(client) && /spellCheck: false/u.test(client),
-    'a plain <pre> is not selectable enough to copy from by hand')
+  check('the dialog renders the report as one selectable element per line',
+    /className: 'sshwsp-report-body'/u.test(client) &&
+      /role: 'document'/u.test(client) &&
+      /lines\.map\(\(line, index\) =>/u.test(client),
+    'a single text field cannot carry a tone per line')
 
   // Wrapping replaced sideways scrolling: a report is read line by line, and
   // dragging horizontally to finish a sentence is the step that makes it unread.
   check('the dialog wraps long lines instead of scrolling sideways',
-    /wrap: 'soft'/u.test(client) &&
-      /\.sshwsp-report-text \{[^}]*white-space: pre-wrap/u.test(client) &&
-      /\.sshwsp-report-text \{[^}]*overflow-x: hidden/u.test(client),
+    /\.sshwsp-report-body \{[^}]*white-space: pre-wrap/u.test(client) &&
+      /\.sshwsp-report-body \{[^}]*overflow-x: hidden/u.test(client),
     'sideways scrolling makes the reader drag to finish a sentence')
+
+  // The tones are the reason the report is not a wall of one colour. They are
+  // derived from the leading word the report already prints, so the assertion
+  // is on the derivation, not on a hand-maintained list of lines.
+  check('a line is toned by its own first word',
+    /function reportLineTone \(line\) \{/u.test(client) &&
+      /\^WARN\\b/u.test(client) && /\^UNKNOWN\\b/u.test(client) && /\^NOTE\\b/u.test(client),
+    'the tone must come from the text, never from a second source of truth')
+  check('a warning is yellow and a broken thing is red',
+    /\^WARN\\b[\s\S]{0,120}?return 'warn'/u.test(client) &&
+      /NOT PINNED\|\^store error:/u.test(client) &&
+      /\.sshwsp-report-line-warn \{ color: var\(--sshwsp-warn\)/u.test(client) &&
+      /\.sshwsp-report-line-bad \{ color: var\(--sshwsp-danger\)/u.test(client),
+    'the two tones a reader acts on must not be the same colour as the prose')
 
   // Copying moved from the section's toolbar into the report window itself.
   check('the dialog carries its own copy control',
@@ -823,20 +1148,23 @@ if (typeof clientRel === 'string' && existsSync(path.join(packageRoot, clientRel
   // user is still reading, and any keystroke replaces the selection. Sliced to
   // the component and COUNTED, because a pattern like "no `area.select()` on
   // mount" is trivially satisfied by writing `areaRef.current?.select()`.
-  const dlgStart = client.indexOf('function ReportDialog (')
-  const dlgEnd = client.indexOf('// Main panel', dlgStart)
-  const dlg = dlgStart >= 0 && dlgEnd > dlgStart ? client.slice(dlgStart, dlgEnd) : ''
-  const selectSites = (dlg.match(/\.select\(/gu) ?? []).length
+  // ReportDialog is the last component in the chunk, so the slice runs to the
+  // export block rather than to a following banner.
+  const dlgStart = dialogs.indexOf('function ReportDialog (')
+  const dlgEnd = dialogs.indexOf('    exports.HostEditor', dlgStart)
+  const dlg = dlgStart >= 0 && dlgEnd > dlgStart ? dialogs.slice(dlgStart, dlgEnd) : ''
+  const selectSites = (dlg.match(/addRange\(/gu) ?? []).length
   const handleCopyAt = dlg.indexOf('const handleCopy = async () => {')
-  const selectAt = dlg.indexOf('.select(')
+  const selectAt = dlg.indexOf('addRange(')
   check('the report dialog is locatable', dlg.length > 0, 'component not found')
   check('the text is not auto-selected when the dialog opens',
     selectSites === 1 && handleCopyAt >= 0 && selectAt > handleCopyAt,
-    `${selectSites} select() call(s) — the only one may be the copy fallback`)
+    `${selectSites} addRange() call(s) — the only one may be the copy fallback`)
   // ...but a FAILED copy does select it: the user pressed "copy" and must be
-  // able to finish it by hand.
+  // able to finish it by hand, on the very lines they are reading.
   check('a failed clipboard write selects the text for a manual copy',
-    /if \(\(await onCopy\(\)\) === true\) return[\s\S]{0,400}?\.select\(\)/u.test(dlg),
+    /if \(\(await onCopy\(\)\) === true\) return[\s\S]{0,400}?addRange\(range\)/u.test(dlg) &&
+      /range\.selectNodeContents\(body\)/u.test(dlg),
     'the copy button would silently do nothing without clipboard permission')
 
   // One fetch spelling. Asserting the CALL COUNT would just re-state the
@@ -846,6 +1174,180 @@ if (typeof clientRel === 'string' && existsSync(path.join(packageRoot, clientRel
   check('the report route is fetched in exactly one place',
     /function fetchReportText \(\)/u.test(client) && fetchSites === 1,
     `${fetchSites} fetch site(s) — a second fetch spelling drifts`)
+
+  // ---- the host form's 「测试」 button
+  //
+  // The panel could only test a host that already existed, so "is this address
+  // right?" was answered by saving a possibly-wrong host first. The button now
+  // sits between 取消 and 保存 and probes the UNSAVED form. Three properties are
+  // load-bearing and none of them is visible in a screenshot:
+  //
+  //  - it posts the FORM (an alias would describe the stored host, not the one
+  //    being typed);
+  //  - save and test build their body with ONE function, or the probe goes
+  //    green about a field the save route never receives;
+  //  - the answer is dropped the moment the form changes, so a stale "可达"
+  //    cannot outlive the address that produced it.
+  const editorStart = dialogs.indexOf('function HostEditor (')
+  const editorEnd = dialogs.indexOf('\n    function ', editorStart + 1)
+  const editorSource = editorStart >= 0 && editorEnd > editorStart ? dialogs.slice(editorStart, editorEnd) : ''
+  check('the host editor is locatable', editorSource.length > 0, 'component not found')
+  const footerAt = editorSource.indexOf("className: 'sshwsp-dialog-footer'")
+  const testAt = editorSource.indexOf('onClick: test,')
+  check('a 测试 button sits in the footer',
+    footerAt >= 0 && testAt > footerAt, `footer=${footerAt} test=${testAt}`)
+  check('...between 取消 and 保存, where the question it answers belongs',
+    testAt > editorSource.indexOf('onClick: onClose') &&
+    testAt < editorSource.indexOf('onClick: submit'),
+    'the probe must sit between the two verbs it bridges')
+  check('...and it posts the form rather than an alias',
+    /fetchJson\(API\.test, \{\s*method: 'POST'[\s\S]{0,200}?JSON\.stringify\(\{ form: payload \}\)/u.test(editorSource),
+    'testing by alias would answer about the saved host')
+  check('...and it never saves',
+    !/API\.hostSave[\s\S]{0,80}test/u.test(editorSource) &&
+    /const test = async \(\) => \{[\s\S]*?\n      \}/u.test(editorSource) &&
+    !/const test = async \(\) => \{[\s\S]{0,600}?onSaved/u.test(editorSource),
+    'a probe that saves is a destructive "test"')
+  check('save and test share one payload builder',
+    /const buildPayload = \(\) => \(\{/u.test(editorSource) &&
+    (editorSource.match(/buildPayload\(\)/gu) ?? []).length >= 3,
+    `${(editorSource.match(/buildPayload\(\)/gu) ?? []).length} use(s)`)
+  check('the validation is shared too, so both verbs refuse the same forms',
+    /const validate = \(\) => \{/u.test(editorSource) &&
+    (editorSource.match(/= validate\(\)/gu) ?? []).length >= 2,
+    `${(editorSource.match(/= validate\(\)/gu) ?? []).length} caller(s)`)
+  check('the answer is dropped once the form changes',
+    /probeLive = probe !== null && probe\.for === JSON\.stringify\(buildPayload\(\)\)/u.test(editorSource),
+    'a green tick would survive the edit that invalidated it')
+  check('the answer renders as a status line, not as an error',
+    /role: 'status'/u.test(editorSource) && /sshwsp-probe-ok/u.test(editorSource) &&
+    /sshwsp-probe-err/u.test(editorSource))
+
+  // ---- panel tabs
+  //
+  // Three tabs, and the property worth pinning is the MAPPING rather than the
+  // markup: a section that lands in two panes is rendered twice with the same
+  // element ids, and one that lands in none disappears while the panel still
+  // looks complete. So the sections are counted per pane instead of trusting
+  // the tab list to be exhaustive.
+  const PANE_NAMES = ['Hosts', 'Workspaces', 'Audit', 'Settings']
+  // Located BY NAME and sliced in FILE order, not in tab order: the audit pane
+  // is declared next to the settings pane (both read `status`), while the tabs
+  // list it third. Slicing by tab order would hand the audit pane the settings
+  // body and report the settings sections as missing.
+  const paneStarts = PANE_NAMES
+    .map(name => ({ name, at: client.indexOf(`const pane${name} = [`) }))
+    .filter(pane => pane.at >= 0)
+    .sort((left, right) => left.at - right.at)
+  const paneBodyOf = {}
+  for (let index = 0; index < paneStarts.length; index += 1) {
+    const next = index + 1 < paneStarts.length
+      ? paneStarts[index + 1].at
+      : client.indexOf('const panes = {', paneStarts[index].at)
+    paneBodyOf[paneStarts[index].name] = next > paneStarts[index].at ? client.slice(paneStarts[index].at, next) : ''
+  }
+  const paneBodies = PANE_NAMES.map(name => paneBodyOf[name] ?? '')
+  check('the panel declares its four panes in tab order',
+    paneBodies.every(body => body.length > 0) &&
+      client.includes("const PANEL_TABS = ['hosts', 'workspaces', 'audit', 'settings']") &&
+      /const panes = \{\s*hosts: paneHosts,\s*workspaces: paneWorkspaces,\s*audit: paneAudit,\s*settings: paneSettings,/u.test(client),
+    paneBodies.map(body => (body.length > 0 ? 'ok' : 'missing')).join(' '))
+  const PANEL_SECTIONS = [
+    '// ---- Hosts',
+    '// ---- Port forwards',
+    '// ---- Mounted workspaces',
+    '// ---- Detached workspaces',
+    '// ---- Persistent remote shells',
+    '// ---- File references',
+    '// ---- Remote environment self-check',
+    '// ---- Diagnostic report',
+    '// ---- The command audit',
+  ]
+  const doubleParked = PANEL_SECTIONS.filter(marker =>
+    paneBodies.filter(body => body.includes(marker)).length !== 1)
+  check('every section lives in exactly one pane',
+    doubleParked.length === 0,
+    doubleParked.join(' | '))
+  // The grouping itself: workspaces = mounted + detached; settings = the three
+  // areas that used to be tabs of their own (forwards + sessions, file
+  // references, and the diagnostic report with the command history above it).
+  // Merging them is only correct if all three really moved — a leftover
+  // forwards section still rendered by a deleted tab would simply vanish.
+  check('the panes group the sections the way the tabs promise',
+    paneBodyOf.Workspaces.includes('// ---- Mounted workspaces') && paneBodyOf.Workspaces.includes('// ---- Detached workspaces') &&
+      paneBodyOf.Audit.includes("className: 'sshwsp-audit sshwsp-audit-full'") &&
+      !paneBodyOf.Audit.includes('// ---- Diagnostic report') &&
+      paneBodyOf.Settings.includes('// ---- Port forwards') && paneBodyOf.Settings.includes('// ---- Persistent remote shells') &&
+      paneBodyOf.Settings.includes('// ---- File references') &&
+      // The settings pane used to repeat the command log. One ring, one table:
+      // the marker and its compact row must be GONE, not merely moved.
+      !paneBodyOf.Settings.includes('// ---- Recent remote commands') &&
+      !paneBodyOf.Settings.includes('sshwsp-cmdrow') &&
+      paneBodyOf.Settings.includes('// ---- Diagnostic report'),
+    'a tab shows a section another tab already owns')
+  // Only the selected pane renders. A `display: none` over all five would keep
+  // every section mounted, which is how a panel ends up running five sections'
+  // effects at once.
+  check('only the selected pane is rendered',
+    /const visiblePane = panes\[panelTab\] \?\? paneHosts/u.test(client) &&
+      /children: visiblePane/u.test(client),
+    'all panes mounted at once')
+  check('the tab row is a real tablist',
+    /className: 'sshwsp-tabs',\s*\n?\s*role: 'tablist'/u.test(client) &&
+      /role: 'tab',/u.test(client) &&
+      /'aria-selected': id === panelTab \? 'true' : 'false'/u.test(client) &&
+      /'aria-controls': PANEL_TABPANEL_ID/u.test(client) &&
+      /tabIndex: id === panelTab \? 0 : -1/u.test(client) &&
+      /role: 'tabpanel'/u.test(client) &&
+      /'aria-labelledby': panelTabIdOf\(panelTab\)/u.test(client),
+    'missing roving tabindex, selection state, or the panel association')
+  check('arrow keys move between tabs and the move takes focus with it',
+    /event\.key === 'ArrowRight'/u.test(client) && /event\.key === 'Home'/u.test(client) &&
+      /selectPanelTab\(PANEL_TABS\[next\]\)/u.test(client) &&
+      /if \(button instanceof HTMLElement\) button\.focus\(\)/u.test(client),
+    'a keyboard user could select a tab they cannot see the focus on')
+  // The host unmounts the panel on every return to the conversation, so a
+  // component-local tab would reset to "hosts" each time. The choice is module
+  // state for exactly that reason.
+  check('the selected tab survives the panel remounting',
+    /let panelTabChoice = 'hosts'/u.test(client) &&
+      /React\.useState\(panelTabChoice\)/u.test(client) &&
+      /panelTabChoice = id/u.test(client),
+    'a per-mount tab resets on every re-entry')
+  check('switching tabs puts the new pane back at the top',
+    /scroller\.scrollTop = 0/u.test(client) && /closest\('\.sshwsp'\)/u.test(client),
+    'switching halfway down a section lands halfway down the next one')
+  // The column: the panel used to paint edge to edge. Centred content with side
+  // whitespace is what the Host's own page does, and it is the reason the panel
+  // stops looking like a settings dump once docked wide.
+  const stylesText = clientPartSource(packageRoot, 'client.styles.js')
+  check('the panel content sits in a centred, width-capped column',
+    /\.sshwsp \{[^}]*padding: 0;/u.test(stylesText) &&
+      /\.sshwsp-panel-inner \{[^}]*max-width: 848px/u.test(stylesText) &&
+      /\.sshwsp-panel-inner \{[^}]*margin: 0 auto/u.test(stylesText) &&
+      /\.sshwsp-panel-inner \{[^}]*padding: 72px 24px 40px/u.test(stylesText),
+    'the column either lost its cap or its side padding')
+  // A percentage padding resolves against the containing block, so centring a
+  // 720px box with `calc(50% - 360px)` eats the whole column on a wide page and
+  // the panel renders as a strip of vertical text. Centring is margin's job.
+  check('the centred column is sized by its cap, never by percentage padding',
+    !/\.sshwsp-panel-inner \{[^}]*padding:[^;}]*%/u.test(stylesText) &&
+      !/\.sshwsp-panel-inner \{[^}]*padding:[^;}]*calc\(50%/u.test(stylesText),
+    'a percentage padding resolves against the container, not the capped box')
+  check('the tab labels exist in both dictionaries',
+    ['panel.tabHosts', 'panel.tabWorkspaces', 'panel.tabAudit', 'panel.tabSettings', 'panel.tabsLabel']
+      .every(key => (client.match(new RegExp(`'${key.replace(/\./gu, '\\.')}':`, 'gu')) ?? []).length === 2),
+    'a tab without a label renders as its key in one language')
+  // The list is ids, not records. Dereferencing a field off a string yields
+  // `undefined`, and the whole row degrades silently in a way that still
+  // "renders five tabs": every label folds to an empty string, every id becomes
+  // `sshwsp-tab-undefined`, and every click selects the same pane. Nothing
+  // throws, so only this shape pins it down.
+  check('the tab row iterates the id list rather than record fields',
+    /const PANEL_TABS = \['hosts', 'workspaces', 'audit', 'settings'\]/u.test(client) &&
+      /PANEL_TABS\.map\(id => jsx\('button'/u.test(client) &&
+      /children: t\(PANEL_TAB_KEYS\[id\]\)/u.test(client),
+    'an id list read as records renders empty labels and one shared pane')
 
   // ---- the status dot
   //
@@ -896,7 +1398,7 @@ if (typeof clientRel === 'string' && existsSync(path.join(packageRoot, clientRel
 // ---------------------------------------------------------------------------
 console.log('\n[a11y: the fourth dialog, the rows, and the row menu]')
 //
-// C-01 (closed; the ledger is docs/optimization-and-future03.md). The panel had four dialogs and wired
+// C-01 (closed). The panel had four dialogs and wired
 // three; the fourth (DirectoryBrowser) had a backdrop and a dialog frame, so it
 // LOOKED covered while keyboard focus walked straight through it into the page
 // behind. Two more holes sat in the same area: the browser's rows were
@@ -910,7 +1412,7 @@ console.log('\n[a11y: the fourth dialog, the rows, and the row menu]')
 // each one is paired with the reverse-verification note in its detail string:
 // removing the construct is what should turn it red.
 {
-  const source = readFileSync(path.join(packageRoot, clientRel), 'utf8')
+  const source = clientSource(packageRoot)
 
   /**
    * The body of one top-level module function, with its comments removed.
@@ -961,45 +1463,77 @@ console.log('\n[a11y: the fourth dialog, the rows, and the row menu]')
     liveIn('DirectoryBrowser', /id: dialog\.titleId, children: t\('browser\.title'/u),
     'aria-labelledby points at nothing')
 
-  // Every row is a directory row. The dialog used to branch — a file was a
-  // static `div`, a directory a `button` — and the file branch was a row the
-  // picker could neither enter nor do anything else with, so it is gone along
-  // with the `rowClassName` / `rowChildren` pair that only existed to feed it.
-  // A directory row is the control; a file row is inert context for the
-  // folder being mounted. Both are pinned here — a file rendered as a button
-  // is a half-control, and a file branch that disappeared would take the
-  // user's view of the folder with it.
+  // A directory row is a button; a FILE row (only when the "show files"
+  // preference is on) is context and must stay inert. The distinction is the
+  // whole point of that option: the picker can enter a directory and can only
+  // mount a directory, so a file row with a handler would offer an action the
+  // dialog does not have.
   check('a directory row is a real button control',
-    liveIn('DirectoryBrowser', /if \(entry\.type !== 'directory'\) \{[\s\S]{0,900}?\}\s*return jsx\('button'/u) &&
+    liveIn('DirectoryBrowser', /return jsx\('button', \{[\s\S]{0,600}?className: isPicked[\s\S]{0,160}?'sshwsp-entry sshwsp-entry-dir'/u) &&
       !/rowcheck|type: 'checkbox'/u.test(bodyOf('DirectoryBrowser')),
     'a directory row is no longer a button, or a checkbox column came back')
-  check('...and a file row is inert, not a second control',
-    liveIn('DirectoryBrowser', /className: 'sshwsp-entry sshwsp-entry-file'[\s\S]{0,400}?FileIcon/u) &&
-      !/onClick: \(event\) => \{ if \(event\.detail === 0\) handleEntry\(entry\) \},[\s\S]{0,200}?sshwsp-entry-file/u.test(bodyOf('DirectoryBrowser')),
-    'a file row is clickable, or the file row lost its own class')
-  check('...with no selection contract left behind',
-    !/rowClassName|rowChildren/u.test(bodyOf('DirectoryBrowser')) &&
-      !/'aria-selected'|setSelection|selectReduce/u.test(bodyOf('DirectoryBrowser')) &&
-      !/\.sshwsp-entry-selected \{/u.test(source),
-    'the selection paint came back')
-  check('...and both pickers ask for the whole listing',
-    (source.match(/limit=\$\{BROWSE_LIST_LIMIT\}&all=1/gu) ?? []).length === 2 &&
-      (source.match(/limit=\$\{BROWSE_LIST_LIMIT\}&dirs=1/gu) ?? []).length === 0,
-    'a picker still filters to directories, so files never reach its rows')
+  check('...and a file row is rendered, but is not a control',
+    liveIn('DirectoryBrowser', /if \(entry\.type !== 'directory'\) \{[\s\S]{0,400}?jsx\('div', \{[\s\S]{0,200}?sshwsp-entry-file/u) &&
+      !/entry\.type !== 'directory'[\s\S]{0,600}?onClick/u.test(bodyOf('DirectoryBrowser')),
+    'a file row is missing, or it grew a click handler')
+  // One picked row, not a selection set: this picker has exactly one verb, and a
+  // set would only exist to serve a batch action that is not here.
+  check('...and the picker holds one picked row, not a selection set',
+    liveIn('DirectoryBrowser', /const \[picked, setPicked\] = React\.useState\(null\)/u) &&
+      liveIn('DirectoryBrowser', /setPicked\(full\)/u) &&
+      !/rowClassName|rowChildren|selectReduce/u.test(bodyOf('DirectoryBrowser')) &&
+      !/new Set\(|new Map\(/u.test(bodyOf('DirectoryBrowser')),
+    'a batch selection set came back to a picker with one verb')
+  check('...and both pickers ask for the listing the preference names',
+    (source.match(/const listingQuery = pickerShowsFiles\(\) \? '&all=1' : '&dirs=1'/gu) ?? []).length === 2 &&
+      (source.match(/\$\{listingQuery\}/gu) ?? []).length === 2 &&
+      !/BROWSE_LIST_LIMIT\}&all=1/u.test(source),
+    'a picker no longer derives its listing from the show-files preference')
 
-  // A directory row is entered by DOUBLE click. A single click used to enter
-  // too, which made the listing impossible to read: every attempt to inspect a
-  // row left the directory. Keyboard activation is the exception, because
-  // React reports it as a click carrying `detail === 0` — dropping the click
-  // handler outright would have made both pickers mouse-only.
-  check('a directory row is entered by double click, not a single one',
+  // A single click PICKS a row and a double click ENTERS it. A single click used
+  // to enter, which made the listing impossible to read; it then did nothing at
+  // all, which meant the only way to act on a subdirectory was to enter it first.
+  // Picking separates "which one" from "go there". Keyboard activation arrives
+  // as a click carrying `detail === 0`; it picks too, and pressing it again on
+  // the picked row enters — otherwise the pickers would be mouse-only again.
+  check('a single click picks a row and a double click enters it',
     liveIn('DirectoryBrowser', /onDoubleClick: \(\) => handleEntry\(entry\)/u) &&
-      liveIn('DirectoryBrowser', /onClick: \(event\) => \{ if \(event\.detail === 0\) handleEntry\(entry\) \}/u),
-    'a single click navigates again, so the listing cannot be read without leaving it')
+      liveIn('DirectoryBrowser', /if \(event\.detail === 0 && isPicked\) \{ handleEntry\(entry\); return \}/u) &&
+      liveIn('DirectoryBrowser', /setPicked\(full\)/u),
+    'a single click navigates again, or a keyboard user cannot pick and then enter')
   check('...and the remote workspace picker uses the same gesture',
     liveIn('RemoteWorkspaceDialog', /onDoubleClick: \(\) => handleEntry\(entry\)/u) &&
-      liveIn('RemoteWorkspaceDialog', /onClick: \(event\) => \{ if \(event\.detail === 0\) handleEntry\(entry\) \}/u),
-    'the two directory pickers disagree about how a row is entered')
+      liveIn('RemoteWorkspaceDialog', /if \(event\.detail === 0 && isPicked\) \{ handleEntry\(entry\); return \}/u) &&
+      liveIn('RemoteWorkspaceDialog', /setPicked\(full\)/u),
+    'the two directory pickers disagree about how a row is picked and entered')
+  // The pick has to be the thing the verb acts on, or it is decoration.
+  check('the mount target is the picked row, else the listed directory',
+    liveIn('DirectoryBrowser', /const target = picked \?\? path/u) &&
+      liveIn('DirectoryBrowser', /remotePath: target,/u),
+    'the pick is decoration: the request still mounts the listed directory')
+  check('...and creating a workspace uses the same rule',
+    liveIn('RemoteWorkspaceDialog', /const target = picked \?\? path/u) &&
+      liveIn('RemoteWorkspaceDialog', /remotePath: target,/u),
+    'a workspace would be created at the listed directory no matter which row was picked')
+  // A refresh can remove the row the pick named. The pick must go with it, or the
+  // button keeps acting on a directory that is no longer on screen.
+  check('...and a new listing drops the pick',
+    liveIn('DirectoryBrowser', /setPicked\(null\)/u) &&
+      liveIn('RemoteWorkspaceDialog', /setPicked\(null\)/u),
+    'an invisible target survives a refresh')
+  check('the picked row is painted and announced',
+    /\.sshwsp-entry-picked \{[^}]*box-shadow/u.test(source) &&
+      (source.match(/'aria-current': isPicked \? 'true' : undefined/gu) ?? []).length === 2,
+    'a pick with no visible state is a pick the user cannot verify')
+  // Both buttons name their target, and the dialog says it in words: the path bar
+  // keeps showing the LISTED directory, so a pick that only changes a tooltip
+  // leaves the user reading one path while the click uses another.
+  check('the target is stated in words, not only in a tooltip',
+    /t\('browser\.picked', \{ path: target \}\)/u.test(source) &&
+      /t\('remote\.picked', \{ path: target \}\)/u.test(source) &&
+      /title: target \?\? undefined/u.test(source) &&
+      (source.match(/'browser\.picked': '[^']*'|'remote\.picked': '[^']*'/gu) ?? []).length === 4,
+    'the visible path and the acted-on path can disagree without a word about it')
 
   // ONE scrollport per dialog, and it is the LIST — not the body. Both listings
   // used to carry a max-height of their own inside a body that ALSO scrolled;
@@ -1024,11 +1558,22 @@ console.log('\n[a11y: the fourth dialog, the rows, and the row menu]')
       /\.sshwsp-browser-header \{[^}]*flex: 0 0 auto/u.test(source) &&
       !/\.sshwsp-browser-header \{[^}]*position: sticky/u.test(source),
     'the form or the path bar is still a flex-shrinking or sticky element of a list that no longer scrolls under it')
-  check('...which needs a height, not just a cap, for flex to divide',
-    /\.sshwsp-dialog-fill \{[^}]*height: min\(88vh, 760px\)/u.test(source) &&
-      /\.sshwsp-dialog-fill \{[^}]*max-height: 88vh/u.test(source) &&
+  // The fill dialog needs a bounded box for flex: 1 to divide, but a FIXED
+  // height is the wrong way to get it: a directory with three entries sat in a
+  // 760px frame with 300px of blank under the last row. The floor does the job
+  // the fixed height did (the body always has a height to divide) and the cap
+  // does the job max-height did — and the cap may not be tighter than the base
+  // dialog's, or the base rule silently wins and the list never gets its rows.
+  const fillRule = source.match(/\.sshwsp-dialog-fill \{[^}]*\}/u)?.[0] ?? ''
+  const baseDialogRule = source.match(/\.sshwsp-dialog \{[^}]*\}/u)?.[0] ?? ''
+  const baseCap = baseDialogRule.match(/max-height: ([^;]+);/u)?.[1] ?? ''
+  check('...which needs a floor, not a fixed height, for flex to divide',
+    /height: auto;/u.test(fillRule) &&
+      /min-height: min\(360px, 60vh\)/u.test(fillRule) &&
+      baseCap !== '' &&
+      fillRule.includes(`max-height: ${baseCap}`) &&
       (source.match(/className: 'sshwsp-dialog sshwsp-dialog-fill'/gu) ?? []).length === 2,
-    'a max-height-only dialog shrinks to its content, so the list never scrolls; a height under the base 80vh cap is silently clipped back')
+    'a max-height-only dialog shrinks to its content, so the list never scrolls; a fixed height leaves blank space under a short list; a cap tighter than the base dialog is silently overridden by it')
   check('...and the form above the list never becomes a scroller of its own',
     /\.sshwsp-form \{[^}]*box-sizing: border-box/u.test(source) &&
       !/\.sshwsp-form \{[^}]*overflow-y: auto/u.test(source),
@@ -1041,6 +1586,26 @@ console.log('\n[a11y: the fourth dialog, the rows, and the row menu]')
   check('...and the browser frame is not a scroll container either',
     /\.sshwsp-browser \{[^}]*overflow: clip/u.test(source),
     "overflow: hidden makes the frame a scroll container whose sticky child never sticks")
+  // The frame belongs to the dialog, not to the box inside it: a second border with
+  // its own radius, and rows indented to 14px, read as a widget dropped into a
+  // dialog. The rows, the toolbar and the target line share the dialog's inset.
+  check('...and the picker IS the dialog body, not a box inside it',
+    !/\.sshwsp-browser \{[^}]*border:/u.test(source) &&
+      /\.sshwsp-browser-header \{[^}]*padding: 10px 20px/u.test(source) &&
+      /\.sshwsp-entry \{[^}]*padding: 8px 20px/u.test(source),
+    'an inner frame told the eye this listing was a different surface than the dialog it fills')
+  check('...and the target line is a status under the list, at the dialog inset',
+    /\.sshwsp-picked \{[^}]*padding: 10px 20px/u.test(source) &&
+      /\.sshwsp-picked \{[^}]*font-size: var\(--sshwsp-font-xs\)/u.test(source) &&
+      /\.sshwsp-picked \{[^}]*border-top/u.test(source),
+    'the line that names where the workspace lands sat 2px from the edge, in mono, above the rows it describes')
+  check('...and every dialog opens with a title AND a close button',
+    !/sshwsp-dialog-title/u.test(clientPartSource(packageRoot, 'client.dialogs.js')) &&
+      !/title\.className = 'sshwsp-dialog-title'/u.test(source) &&
+      // Five shared dialogs plus the new-workspace wizard.
+      (clientPartSource(packageRoot, 'client.dialogs.js').match(/className: 'sshwsp-dlg-head'/gu) ?? []).length === 5 &&
+      /className: 'sshwsp-dlg-head'/u.test(clientPartSource(packageRoot, 'client.add-workspace.js')),
+    'a plain title bar left the picker and the host editor with the footer button as their only exit')
 
   // The menu: focus moves in, arrows move between items, Escape and Tab close,
   // and it can be opened without a mouse.
@@ -1123,7 +1688,7 @@ console.log('\n[a11y: the fourth dialog, the rows, and the row menu]')
     /    async function copyRowPath \(/u.test(source) && /    async function mountRowAsRoot \(/u.test(source),
     'an `async function` is invisible to bodyOf, so liveIn would test an empty slice')
   check('the row menu offers copying the path',
-    liveIn('openTaskMenu', /translate\('rowmenu\.copyPath'\)/u),
+    liveIn('rowMenuModel', /translate\('rowmenu\.copyPath'\)/u),
     'the row menu has no copy action')
   check('...copying the ssh:// spelling, not the bare remote path',
     liveIn('copyRowPath', /writeText\(absPath\)/u),
@@ -1133,37 +1698,32 @@ console.log('\n[a11y: the fourth dialog, the rows, and the row menu]')
       (bodyOf('copyRowPath').match(/rowmenu\.copyUnavailable/gu) ?? []).length === 2,
     'a copy that quietly did nothing leaves stale clipboard content behind')
   check('the row menu offers rename and delete for remote rows',
-    liveIn('openTaskMenu', /translate\('rowmenu\.rename'\)/u) &&
-      liveIn('openTaskMenu', /translate\('rowmenu\.delete'\)/u),
+    liveIn('rowMenuModel', /translate\('rowmenu\.rename'\)/u) &&
+      liveIn('rowMenuModel', /translate\('rowmenu\.delete'\)/u),
     'the row menu has no rename/delete actions')
-  check('...and the same pair for LOCAL rows (outside the remote branch)',
-    /if \(remote !== null\)[\s\S]{0,2600}?translate\('rowmenu\.delete'\)/u.test(bodyOf('openTaskMenu')) === false ||
-      (bodyOf('openTaskMenu').match(/translate\('rowmenu\.rename'\)/gu) ?? []).length >= 1,
+  check('...and both are appended to every menu, not only inside the remote branch',
+    /const destructive = \[\]/u.test(bodyOf('rowMenuModel')) &&
+      /return \[\.\.\.items, \.\.\.destructive\]/u.test(bodyOf('rowMenuModel')),
     'rename/delete sit inside the remote-only branch')
-  check('...at most eight single-line items and at most three rules',
-    (bodyOf('openTaskMenu').match(/createTransferItem\(/gu) ?? []).length <= 8 &&
-      (bodyOf('openTaskMenu').match(/createMenuSeparator\(\)/gu) ?? []).length <= 3 &&
-      !/menuitem-desc/u.test(bodyOf('openTaskMenu')),
-    'the row menu grew a description line, a fourth rule, or more than eight items')
+  check('...at most eight descriptors, and ONE renderer that draws them',
+    (bodyOf('rowMenuModel').match(/id: '/gu) ?? []).length <= 8 &&
+      (source.match(/createTransferItem\(/gu) ?? []).length === 1 &&
+      (source.match(/createMenuSeparator\(\)/gu) ?? []).length === 1 &&
+      !/menuitem-desc/u.test(bodyOf('rowMenuModel')),
+    'a second renderer, a description line, or more than eight items came back')
   // There is no longer a SECOND verb for a batch: one item, one label, and the
   // decision of what it acts on belongs to `resolveTargets` alone. A menu that
   // grew a batch entry back would be a second answer to the same question.
   check('...and there is exactly one download verb, whatever the selection',
-    (bodyOf('openTaskMenu').match(/translate\('transfer\.download'\)/gu) ?? []).length === 1 &&
-      !/batch/u.test(bodyOf('openTaskMenu')) &&
-      (bodyOf('openTaskMenu').match(/translate\('rowmenu\.delete'\)/gu) ?? []).length === 1,
+    (bodyOf('rowMenuModel').match(/translate\('transfer\.download'\)/gu) ?? []).length === 1 &&
+      !/batch/u.test(bodyOf('rowMenuModel')) &&
+      (bodyOf('rowMenuModel').match(/translate\('rowmenu\.delete'\)/gu) ?? []).length === 1,
     'a second, selection-sized verb came back into the row menu')
-  check('...with its own rule directly above rename/delete',
-    (() => {
-      const body = bodyOf('openTaskMenu')
-      const renameAt = body.indexOf("translate('rowmenu.rename')")
-      const guardAt = body.indexOf('lastBeforeDestructive')
-      return renameAt > 0 && guardAt > 0 && guardAt < renameAt &&
-        body.slice(guardAt, renameAt).includes('createMenuSeparator') &&
-        body.includes("!String(lastBeforeDestructive.className).includes('sshwsp-menusep')")
-    })(),
-    'the destructive pair lost the separator above rename')
-  check('...and a right-click hands the whole selection to resolveTargets',
+  check('...with its own rule directly above the destructive group',
+    /destructive\[0\]\.separatorBefore = true/u.test(bodyOf('rowMenuModel')) &&
+      /if \(entry\.separatorBefore === true\) menu\.appendChild\(createMenuSeparator\(\)\)/u.test(bodyOf('renderMenuDom')),
+    'the group rule is sniffed off the last child again, or the destructive group lost it')
+  check('...and a right-click hands the whole selection to the model',
     (() => {
       const body = bodyOf('installTreeMenuBridge')
       // The bridge must not pre-filter the selection. Every rule about "this
@@ -1171,21 +1731,37 @@ console.log('\n[a11y: the fourth dialog, the rows, and the row menu]')
       // (only when the row happened to be inside a batch) is a second answer
       // waiting to disagree with what the action then does.
       return /openTaskMenu\(ctx, path, kind === 'directory', treeRootOf\(row\), x, y, undefined, \{ items: selected \}\)/u.test(body) &&
-        !/inSelection/u.test(body)
+        !/inSelection/u.test(body) &&
+        /resolveTargets\(clickedRow, selection\?\.items\)/u.test(bodyOf('rowMenuModel'))
     })(),
     'the bridge decided the target set before resolveTargets could')
-  check('the row menu is 220px and runs compact (12px labels, 24px rows); the chooser keeps its width and two-line size',
-    /\.sshwsp-flowmenu \{[^}]*width: 220px/u.test(source) &&
-      /\.sshwsp-flowmenu:not\(\.sshwsp-flowmenu-roomy\) \.sshwsp-menuitem \{ min-height: 24px; gap: 6px; padding: 3px 6px; \}/u.test(source) &&
-      /\.sshwsp-flowmenu:not\(\.sshwsp-flowmenu-roomy\) \.sshwsp-menuitem-title \{ font-size: 12px; \}/u.test(source) &&
-      // The compact rules must not leak into the chooser: its rows keep the
-      // shared base (13px title, 9px 10px padding) because descriptions are
-      // its whole point.
-      /\.sshwsp-menuitem-title \{ display: block; font-size: 13px;/u.test(source) &&
-      /\.sshwsp-flowmenu-roomy \.sshwsp-menuitem \{ align-items: flex-start; gap: 10px; padding: 9px 10px; border-radius: 7px; \}/u.test(source) &&
-      /\.sshwsp-flowmenu-roomy \{ width: 250px;/u.test(source) &&
+  check('the fallback menu wears the Host context menu metrics, and the chooser keeps its two-line size',
+    // The plugin sheet is what draws when the Host has no context-menu service —
+    // and what draws when the Host refuses to open one. It stands in for the
+    // Host's own menu, so it has to measure like it: content-sized between 144px
+    // and 360px, a 16px sheet radius, 34px rows at 6px 8px padding with a 12px
+    // item radius, and a .5px rule inset by 8px. It used to run 24px rows at a
+    // 12px label inside a fixed 220px sheet, which read as a different menu.
+    /\.sshwsp-flowmenu \{[^}]*width: max-content; min-width: min\(144px, calc\(100vw - 24px\)\); max-width: min\(360px, calc\(100vw - 24px\)\)/u.test(source) &&
+      /\.sshwsp-flowmenu \{ position: fixed;[^}]*border-radius: var\(--sshwsp-radius-lg\)/u.test(source) &&
+      /\.sshwsp-menuitem \{[^}]*min-height: 34px;[^}]*padding: 6px 8px;[^}]*border-radius: var\(--sshwsp-radius-md\)/u.test(source) &&
+      /\.sshwsp-menusep \{ height: 0\.5px; margin: 3px 8px;/u.test(source) &&
+      // The chooser keeps its own geometry: two-line rows are its whole point,
+      // so it is the one sheet that is fixed-width and lets the label wrap.
+      /\.sshwsp-flowmenu-roomy \{ width: 250px; max-width: none;/u.test(source) &&
+      /\.sshwsp-flowmenu-roomy \.sshwsp-menuitem \{ align-items: flex-start; gap: 10px; min-height: 0; padding: 9px 10px; \}/u.test(source) &&
+      /\.sshwsp-flowmenu-roomy \.sshwsp-menuitem-text \{ overflow: visible; white-space: normal; \}/u.test(source) &&
       /sshwsp-flowmenu sshwsp-flowmenu-roomy/u.test(source),
-    'menu widths or row density drifted (compact geometry leaked into the chooser?)')
+    'the fallback menu stopped matching the Host menu it stands in for, or the chooser lost its two-line rows')
+  check('...and a content-sized sheet is measured, not assumed',
+    // The companion to the rule above: the old clamp subtracted a fixed 220px,
+    // which would slide a 360px menu off the right edge. It has to read the
+    // mounted element — and keep the constant only as the not-yet-laid-out
+    // fallback.
+    /const sheetWidth = el\.getBoundingClientRect\(\)\.width/u.test(source) &&
+      /el\.appendChild|document\.body\.appendChild\(el\)[\s\S]{0,600}?getBoundingClientRect\(\)\.width/u.test(source) &&
+      !/window\.innerWidth - FLOW_MENU_WIDTH - 8/u.test(source),
+    'the clamp went back to a fixed width, so a wide menu can overflow')
   check('...through the SAME route the browser dialog uses',
     liveIn('mountRowAsRoot', /fetchJson\(API\.mount,/u) &&
       // `handleMount` is a `const … = async () =>` arrow inside the dialog
@@ -1250,68 +1826,26 @@ console.log('\n[a11y: the fourth dialog, the rows, and the row menu]')
 // ---------------------------------------------------------------------------
 // The map at the top of the bundle must describe the bundle
 // ---------------------------------------------------------------------------
-// The map is the only navigation aid in a file this size, and it had drifted to
-// ten entries while the file held eighteen sections: two entries named banners
-// that do not exist ("Forwarding panel", "Directory flow / persistent
-// sessions"), the rest were renamed, and six real sections were missing. A
-// stale map is worse than no map — it sends a reader to a section that is not
-// there and hides the one they wanted.
-//
-// Nothing caught it because a comment cannot fail. This does: parse the real
-// banners, parse the map, and require the two lists to agree in content and in
-// order. Order matters because the map's whole claim is "a jump-to-next-banner
-// walk visits them in order".
+// The rule itself lives in `scripts/client-map.mjs` so `npm run check` can
+// enforce it on every run, and so it still means something once the bundle has
+// more than one part. This suite reports it as assertions.
 {
-  const client = readFileSync(path.join(packageRoot, clientRel), 'utf8')
-  const borderRe = /^ {4}\/\/ =+\s*$/u
-  const lines = client.split('\n')
-  const banners = []
-  for (let i = 1; i < lines.length - 1; i += 1) {
-    if (!borderRe.test(lines[i - 1]) || !borderRe.test(lines[i + 1])) continue
-    if (borderRe.test(lines[i])) continue
-    const title = lines[i].trim().replace(/^\/\/ ?/u, '')
-    if (title === '') continue
-    banners.push(title)
+  const verdict = compareClientMap()
+  const described = verdict.parts.filter(part => part.entries.length > 0)
+  check('the map lists at least one section', described.length > 0 && described.every(part => part.sections.length > 0),
+    JSON.stringify(verdict.parts.map(part => ({ name: part.name, sections: part.sections.length }))))
+  for (const part of verdict.parts) {
+    if (part.entries.length === 0) continue
+    check(`${part.name}: the map numbers its entries consecutively from 1`, part.numbersOk)
+    check(`${part.name}: every section banner appears in the map`, part.missingFromMap.length === 0,
+      `missing ${JSON.stringify(part.missingFromMap)}`)
+    check(`${part.name}: the map names no section that does not exist`, part.phantomInMap.length === 0,
+      `phantom ${JSON.stringify(part.phantomInMap)}`)
+    check(`${part.name}: the map lists the sections in file order`, part.orderOk,
+      JSON.stringify({ map: part.entries, actual: part.sections }))
+    check(`${part.name}: no banner describes an empty section`, part.emptySections.length === 0,
+      JSON.stringify(part.emptySections))
   }
-  // The map's own banner is not a section of the file it describes.
-  const sections = banners.slice(1)
-
-  // Map entries look like `//   7. Directory browser dialog` — a number, a dot,
-  // then the title. The trailing parenthetical is a gloss, not part of the
-  // title, so it is stripped before the comparison.
-  const mapEntries = [...client.matchAll(/^ {4}\/\/ +(\d+)\. (.+)$/gmu)]
-    .map(match => ({ number: Number(match[1]), title: match[2].trim() }))
-
-  check('the map lists at least one section', mapEntries.length > 0, String(mapEntries.length))
-  check('the map numbers its entries consecutively from 1',
-    mapEntries.every((entry, index) => entry.number === index + 1),
-    JSON.stringify(mapEntries.map(e => e.number)))
-
-  /** Strip the map's parenthetical gloss and normalise whitespace. */
-  const plain = (title) => title.replace(/\s*\([^)]*\)\s*$/u, '').trim()
-  /** Compare two titles, allowing an extra parenthetical on either side. */
-  const sameSection = (a, b) => {
-    const left = plain(a).toLowerCase()
-    const right = plain(b).toLowerCase()
-    if (left === right) return true
-    // A map entry may gloss a banner that itself carries a parenthetical; in
-    // that case one is a prefix of the other. Prefixes only — "Host card" and
-    // "Host editor dialog" must never be treated as the same section.
-    return left.startsWith(right) || right.startsWith(left)
-  }
-
-  const missingFromMap = sections.filter(title => !mapEntries.some(entry => sameSection(entry.title, title)))
-  check('every section banner appears in the map', missingFromMap.length === 0,
-    `missing ${JSON.stringify(missingFromMap)}`)
-
-  const phantomInMap = mapEntries.filter(entry => !sections.some(title => sameSection(entry.title, title)))
-  check('the map names no section that does not exist', phantomInMap.length === 0,
-    `phantom ${JSON.stringify(phantomInMap.map(e => e.title))}`)
-
-  check('the map lists the sections in file order',
-    mapEntries.length === sections.length &&
-      mapEntries.every((entry, index) => sameSection(entry.title, sections[index])),
-    JSON.stringify({ map: mapEntries.map(e => e.title), actual: sections }))
 }
 
 if (failures.length > 0) {
@@ -1321,7 +1855,7 @@ if (failures.length > 0) {
 // ---------------------------------------------------------------- provenance
 console.log('\n[provenance] the panel admits how old the cached sections are')
 {
-  const source = readFileSync(path.join(packageRoot, 'lib', 'client.js'), 'utf8')
+  const source = clientSource(packageRoot)
   // The renderer must exist and be USED: a helper with no call site renders
   // nothing while reading as implemented.
   check('a provenance renderer exists', /function provenanceText/u.test(source))
@@ -1330,7 +1864,7 @@ console.log('\n[provenance] the panel admits how old the cached sections are')
   // with `false &&` left it green while the panel showed nothing. Requiring the
   // call to sit inside the returned tree is what makes it a rendering claim.
   check('and the panel calls it from the rendered tree',
-    isLive(source, /provenanceText\(t, status\.provenance\?\.capabilities\) !== undefined && jsx\(/u),
+    /jsxs\('div', \{ className: 'sshwsp',[\s\S]{0,3000}?provenanceText\(t, status\.provenance/.test(source),
     'no reachable call site')
   check('the call is not guarded by a constant',
     !/false && jsx\('div'[\s\S]{0,80}provenance/u.test(source), 'guarded by `false &&`')
@@ -1361,8 +1895,8 @@ console.log('\n[provenance] the panel admits how old the cached sections are')
 // ONCE (the server stages and renames, so a repeat is idempotent), and the
 // sentence is chosen by how long the request lasted.
 {
-  const client = readFileSync(path.join(packageRoot, clientRel), 'utf8')
-  const routes = readFileSync(path.join(packageRoot, 'lib', 'routes.js'), 'utf8')
+  const client = clientSource(packageRoot)
+  const routes = routeSource(packageRoot)
   check('the chunked sender retries a transport death once',
     client.includes('for (let attempt = 1; attempt <= maxAttempts; attempt += 1)'), 'no retry loop')
   check('the retry is gated on a network-level failure, never on a JSON verdict',
@@ -1383,7 +1917,10 @@ console.log('\n[provenance] the panel admits how old the cached sections are')
     (client.match(/body: file,/gu) ?? []).length === 0,
     'a Blob/File body is still posted somewhere')
   check('...while the raw streaming route stays declared server-side',
-    routes.includes('path: ROUTES.upload') && routes.includes("guardRaw(req, res, 'POST')"),
+    // The route moved into lib/routes/transfers.js; the claim is unchanged —
+    // the raw endpoint still exists and is still behind the raw guard.
+    readFileSync(path.join(packageRoot, 'lib', 'routes', 'transfers.js'), 'utf8').includes('path: ROUTES.upload') &&
+      readFileSync(path.join(packageRoot, 'lib', 'routes', 'transfers.js'), 'utf8').includes("guardRaw(req, res, 'POST')"),
     'the streaming route was removed, not merely left unused by the browser')
   for (const key of ['transfer.networkFailFast', 'transfer.retried']) {
     const count = client.split(`'${key}'`).length - 1
@@ -1398,8 +1935,8 @@ console.log('\n[provenance] the panel admits how old the cached sections are')
 // event, and a body stream cannot be paused. One transport therefore remains,
 // and it is the one that also crosses the packaged shell's `dsh-app://` origin.
 {
-  const client = readFileSync(path.join(packageRoot, clientRel), 'utf8')
-  const routes = readFileSync(path.join(packageRoot, 'lib', 'routes.js'), 'utf8')
+  const client = clientSource(packageRoot)
+  const routes = routeSource(packageRoot)
   check('the browser no longer chooses an upload transport by page origin',
     !/canCarryBinaryBody|postFileAsBody/u.test(client),
     'a raw-body path is still branchable, so progress and cancel depend on the origin')
@@ -1466,8 +2003,8 @@ console.log('\n[provenance] the panel admits how old the cached sections are')
 // store. These pin the shape that makes that true, and the places where a
 // helpful-looking alternative would quietly become a second truth.
 {
-  const client = readFileSync(path.join(packageRoot, clientRel), 'utf8')
-  const transfer = readFileSync(path.join(packageRoot, 'lib', 'transfer.js'), 'utf8')
+  const client = clientSource(packageRoot)
+  const transfer = readFileSync(path.join(packageRoot, 'lib', 'transfer', 'transfer.js'), 'utf8')
 
   check('there is exactly one queue store',
     (client.match(/let transferQueueState = /gu) ?? []).length === 1,
@@ -1577,7 +2114,7 @@ console.log('\n[the toast window, measured on the code that ships]')
 // against a fake DOM and a fake clock, because "a timer exists" is also true of
 // one that removes the wrong node, and of one a hover does not cancel.
 {
-  const client = readFileSync(path.join(packageRoot, clientRel), 'utf8')
+  const client = clientSource(packageRoot)
 
   {
     const dom = makeToastDom()
@@ -1671,7 +2208,7 @@ console.log('\n[the toast window, measured on the code that ships]')
 // collapsing the two levels back into one line.
 console.log('\n[the file-reference zone: two titles, and they are not interchangeable]')
 {
-  const source = readFileSync(path.join(packageRoot, clientRel), 'utf8')
+  const source = clientSource(packageRoot)
   check('the file-reference zone has its own heading key, in both dictionaries',
     (source.match(/'passthrough\.group':/gu) ?? []).length === 2,
     `${(source.match(/'passthrough\.group':/gu) ?? []).length} definition(s) — zh and en both need one`)
@@ -1679,34 +2216,34 @@ console.log('\n[the file-reference zone: two titles, and they are not interchang
     source.includes("'passthrough.group': '文件引用设置'") &&
       source.includes("'passthrough.group': 'File reference settings'"),
     'the zone heading still reads as the old single title')
-  check('the scheme heading is the renamed one',
-    source.includes("'passthrough.title': '显式文件引用 scheme'") &&
-      source.includes("'passthrough.title': 'Explicit file reference scheme'"),
-    'the scheme heading was not renamed')
+  check('the scheme field is labelled with the prototype\'s one line',
+    source.includes("'passthrough.schemeLabel': '显式文件引用 scheme · 本机路径前缀'") &&
+      source.includes("'passthrough.schemeLabel': 'Explicit file reference scheme · local path prefix'"),
+    'the field label no longer names both halves of the setting')
   // A leftover copy of the old title is a SECOND name for the same zone, which
   // is how the panel came to describe one block two ways.
   check('the previous section title survives nowhere in the dictionaries',
     !source.includes("'Host Path Passthrough'") &&
-      !source.includes("'passthrough.title': '本机路径直通'"),
+      !source.includes("'passthrough.title': '本机路径直通'") &&
+      !source.includes("'passthrough.title':"),
     'a dictionary still carries the previous title')
   check('the zone heading renders as a section head, like the other panel sections',
     isLive(source, /jsx\('div', \{ className: 'sshwsp-section-head', children: \[\s*jsx\('h3', \{ children: t\('passthrough\.group'\) \}\),/u),
     'the zone heading is gone, or it is no longer the section head')
-  check('the scheme heading renders BELOW it, as an h4',
-    isLive(source, /jsx\('h4', \{ children: t\('passthrough\.title'\) \}\)/u) &&
-      !isLive(source, /jsx\('h3', \{ children: t\('passthrough\.title'\) \}/u),
-    'the two headings are one level again, so the block has one title')
-  check('the h4 follows the section head rather than preceding it',
+  // One heading per block. The h4 that used to sit between the zone head and
+  // the field gave the same control two names and pushed the box a line away
+  // from its label; the prototype has the label carry both halves instead.
+  check('no h4 subheading sits between the zone head and the field',
+    !isLive(source, /jsx\('h4', /u) &&
+      !/\.sshwsp h4 \{/u.test(source),
+    'a second heading is back, or the h4 rule outlived its only element')
+  check('the labelled field follows the zone head',
     (() => {
       const head = source.indexOf("jsx('h3', { children: t('passthrough.group') })")
-      const sub = source.indexOf("jsx('h4', { children: t('passthrough.title') })")
-      return head >= 0 && sub > head
+      const field = source.indexOf("t('passthrough.schemeLabel')")
+      return head >= 0 && field > head
     })(),
-    'the subheading renders above the zone it belongs to')
-  check('the h4 is styled one level down from the h3',
-    /\.sshwsp-page h4 \{ font-size: 13px; font-weight: 500; margin: 0 0 10px;/u.test(source) &&
-      /\.sshwsp-page h3 \{ font-size: 14px; font-weight: 600;/u.test(source),
-    'no lighter h4 rule — the subheading looks identical to the zone head, or is unstyled')
+    'the field renders above the zone it belongs to')
   check('the scheme box keeps its own accessible name',
     source.includes("'aria-label': t('passthrough.scheme')") &&
       source.includes("'passthrough.scheme': '本机路径前缀'"),
@@ -1723,7 +2260,7 @@ console.log('\n[the file-reference zone: two titles, and they are not interchang
 // assertions exist to make that copy fail loudly if it comes back.
 console.log('\n[the scheme rules are published, not duplicated]')
 {
-  const source = readFileSync(path.join(packageRoot, clientRel), 'utf8')
+  const source = clientSource(packageRoot)
   const start = source.indexOf('const savePassthroughScheme = async () => {')
   const end = source.indexOf('const handleUnforward', start)
   const body = start < 0 || end <= start ? '' : source.slice(start, end)
@@ -1748,21 +2285,32 @@ console.log('\n[the scheme rules are published, not duplicated]')
     const count = (source.match(new RegExp(`'passthrough\\.${key}':`, 'gu')) ?? []).length
     check(`'passthrough.${key}' is defined in both dictionaries`, count === 2, `${count} definition(s)`)
   }
-  // The hint is the only place the panel states the rules the user cannot see
-  // being applied. All four of them have to be there, in both languages: one
-  // prefix at a time, the 3-character minimum, the reserved list living on the
-  // server, and the NAME/path case split.
+  // The hint is short by design (the prototype's settings page states the rule
+  // in one sentence and leaves the syntax to the server's error messages), so
+  // it pins the ONE rule a user must know before typing: what the word is for,
+  // and that only one can exist. The 3-character minimum, the reserved list and
+  // the name/path case split are enforced by the server and reported through
+  // `passthrough.schemeTooShort` / `schemeReserved` / `schemeInvalid`, which the
+  // checks below pin instead of a paragraph nobody reads.
   const hintLines = source.split('\n').filter(line => line.includes("'passthrough.schemeHint':"))
   check('the hint is one line per language',
     hintLines.length === 2, `${hintLines.length} line(s)`)
-  check('the Chinese hint states the one-prefix rule, the 3-character minimum and the case split',
-    hintLines[0] !== undefined && hintLines[0].includes('一个') && hintLines[0].includes('3') &&
-      hintLines[0].includes('大小写') && hintLines[0].includes('保留名'),
+  check('the Chinese hint says what the prefix is for, with an example, and that only one exists',
+    hintLines[0] !== undefined && hintLines[0].includes('本机路径') &&
+      hintLines[0].includes('local:/Volumes/SSD/a.md') && hintLines[0].includes('只能配置一个前缀'),
     hintLines[0] === undefined ? 'missing' : hintLines[0].slice(0, 120))
-  check('the English hint states the same three rules',
-    hintLines[1] !== undefined && /only one prefix/iu.test(hintLines[1]) && hintLines[1].includes('3') &&
-      /case-insensitiv/iu.test(hintLines[1]) && /reserved/iu.test(hintLines[1]),
+  check('the English hint says the same three things',
+    hintLines[1] !== undefined && /THIS machine/iu.test(hintLines[1]) &&
+      hintLines[1].includes('local:/Volumes/SSD/a.md') && /only one prefix/iu.test(hintLines[1]),
     hintLines[1] === undefined ? 'missing' : hintLines[1].slice(0, 120))
+  check('the rules the hint no longer recites are still reported when they bite',
+    // The dictionaries are checked key-by-key above; what matters here is that
+    // the panel still RENDERS each refusal, so a rule can never exist only in
+    // the server's validator.
+    source.includes("t('passthrough.schemeTooShort')") &&
+      source.includes("t('passthrough.schemeReserved')") &&
+      source.includes("t('passthrough.schemeInvalid')"),
+    'a rule the server enforces is neither in the hint nor in a message the user can see')
   // A stored-but-unusable value has to be visible: degrading it silently is how
   // "my prefix stopped working" becomes unreportable.
   check('the panel renders the degraded-value warning above the settings',
@@ -1787,7 +2335,7 @@ console.log('\n[the scheme rules are published, not duplicated]')
 // The workspace browser tab: shared selection, degrade path, bilingual keys
 // ---------------------------------------------------------------------------
 {
-  const source = readFileSync(path.join(packageRoot, clientRel), 'utf8')
+  const source = clientSource(packageRoot)
   /** Slice one declaration out of the bundle, comments stripped. */
   const sliceBody = (name) => {
     const forms = [
@@ -1868,21 +2416,28 @@ console.log('\n[the scheme rules are published, not duplicated]')
     'removing the tab took the host tree\'s menu with it')
   check('read-only sessions disable rename/delete before the click',
     source.includes("translate('rowmenu.readonly')") &&
-      source.includes('mutationPolicyOf({ sessionId, root })') &&
-      source.includes('entry.disabled = true'),
+      source.includes('policyOf(claim)') &&
+      source.includes('node.disabled = true') &&
+      source.includes('policyGate(policy, remoteTargetOf(absPath) === null)'),
     'the menu offers destructive actions a read-only session will refuse')
   check('no entry into the removed tab survives anywhere',
     !/browse\.entry/u.test(source) && !/browse\.tabTitle/u.test(source) && !/browse\.slotMissing/u.test(source),
     'the panel still advertises a tab that is gone')
-  // ONE label per verb, whatever the selection: a menu that changes its
-  // wording with the count is a second answer to "what will this delete", and
-  // the confirmation already owns the scope.
-  check('the row menu labels the two destructive verbs once, without a count',
-    !source.includes('rowmenu.downloadSelected') &&
-      !source.includes("translate('transfer.selected'") &&
-      /label: translate\('transfer\.download'\)/u.test(source) &&
-      /label: translate\('rowmenu\.delete'\)/u.test(source),
-    'a menu label still varies with the selection')
+  // The menu has ONE renderer, and it is this plugin's. Handing the model to
+  // the host's context-menu service is what made the same right-click look like
+  // the host in a local tree and like the plugin in a remote one.
+  check('the tree menu is drawn by this plugin and nothing else',
+    /function renderMenuDom \(model, x, y\)/u.test(source) &&
+      /function openTreeMenu \(model, x, y\) \{\s*return renderMenuDom\(model, x, y\)/u.test(source) &&
+      !/hostMenuEntries|openHostMenu|registerHostMenuProvider|hostMenusOf/u.test(source),
+    'a second renderer is back, or openTreeMenu stopped drawing')
+  check('...and the client still asks the host for nothing extra',
+    /const inject = \['slots', 'locale'\]/u.test(source) &&
+      !/\.get\??\.\('contextMenus'\)/u.test(source),
+    'the menu grew a host service dependency')
+  check('...while a right-click inside a host menu is still not a menu gesture',
+    /target\.closest\(`\[\$\{TASK_MENU_ATTR\}\], \[\$\{CONTEXT_MENU_ATTR\}\]`\)/u.test(source),
+    'right-clicking inside a menu reopens ours over it')
   const keys = ['transfer.downloadTargetTitle',
     'transfer.downloadTargetSubtitle', 'transfer.chooseTarget', 'transfer.downloadQueued',
     'transfer.skippedLocal',
@@ -1907,6 +2462,65 @@ console.log('\n[the scheme rules are published, not duplicated]')
   const onlyEn = [...enKeys].filter(key => !zhKeys.has(key))
   check('the two dictionaries have the same keys', onlyZh.length === 0 && onlyEn.length === 0,
     JSON.stringify({ onlyZh, onlyEn }))
+}
+
+// The marks observer is the one listener that sees EVERY streamed token, so its
+// cost is a property of the module, not of a component. These three assertions
+// are the observable half of "a burst must not scan the document per token".
+{
+  const marksSource = readFileSync(path.join(here, '..', 'lib', 'client', 'client.marks.js'), 'utf8')
+  check('the marks observer does not retain the replaced text of every token',
+    /characterDataOldValue:\s*false/u.test(marksSource), 'characterDataOldValue is not disabled')
+  check('...and coalesces passes behind a minimum interval',
+    /const MARKS_MIN_INTERVAL_MS = \d+/u.test(marksSource) && /lastMarkPassAt/u.test(marksSource),
+    'no interval gate, so a token burst still schedules a pass per frame')
+  check('...whose pending timer is cleared when the module is uninstalled',
+    /clearTimeout\(markPassTimer\)/u.test(marksSource), 'a queued pass survives dispose')
+}
+
+// The panel's footer: one ask and three exits. What matters here is not the
+// wording but that they are LINKS the Host is allowed to open, pointed at the
+// repository this package actually lives in — and that the star row is not one of
+// the settings, which is a layout fact the markup has to keep.
+{
+  // The footer is in the panel CHUNK, and its neighbours moved twice: the
+  // port-forward area is `client.forwards.js` now, and the audit tab is
+  // `client.panel-audit.js`. Reading the concatenation and slicing to
+  // `function forwardUrlOf` used to bound this block; both markers now live in
+  // chunks that sort BEFORE the panel, so the slice must be taken from the panel
+  // itself and ended at a marker the panel still owns.
+  const panel = clientPartSource(packageRoot, 'client.panel.js')
+  const pkg = JSON.parse(readFileSync(path.join(packageRoot, 'package.json'), 'utf8'))
+  const githubOf = (value) => String(value ?? '')
+    .replace(/^git\+/u, '')
+    .replace(/^https?:\/\/github\.com\//u, '')
+    .replace(/\.git$/u, '')
+    .replace(/[#?].*$/u, '')
+    .replace(/\/$/u, '')
+  const start = panel.indexOf('const REPOSITORY_URL = ')
+  const about = start >= 0 ? panel.slice(start, panel.indexOf('How many rows a section shows', start)) : ''
+  check('the footer names the repository once', /const REPOSITORY_URL = 'https:\/\/[^']+'/u.test(about))
+  const declared = /const REPOSITORY_URL = '([^']+)'/u.exec(about)?.[1] ?? ''
+  check('...and it is the repository package.json names',
+    githubOf(declared) === githubOf(pkg.repository?.url), `${declared} vs ${pkg.repository?.url}`)
+  check('...with docs and changelog inside that repository',
+    about.includes('${REPOSITORY_URL}/tree/main/docs') && about.includes('${REPOSITORY_URL}/blob/main/CHANGELOG.md'))
+
+  const strip = panel.indexOf('className: \'sshwsp-about\'')
+  const stripEnd = strip >= 0 ? panel.indexOf('const panes = {', strip) : -1
+  const markup = strip >= 0 && stripEnd > strip ? panel.slice(strip, stripEnd) : ''
+  check('the footer renders an ask and a link row', strip > 0 && markup.length > 0, 'about strip missing')
+  check('...as anchors the Host can open, never window.open',
+    !/window\.open\(/u.test(markup) &&
+      (markup.match(/target: '_blank'/gu) ?? []).length === 2 &&
+      (markup.match(/rel: 'noreferrer noopener'/gu) ?? []).length === 2,
+    'target=_blank without rel lets the opened page reach back through window.opener')
+  check('...each wearing the mark that says what it is',
+    /React\.createElement\(GitHubIcon, \{ size: 16 \}\)/u.test(markup) &&
+      /React\.createElement\(ExternalLinkIcon, \{ size: 11 \}\)/u.test(markup),
+    'the star without the GitHub mark, or a link without the outward arrow')
+  check('...and the hrefs come from the constants, not from string literals in the markup',
+    !/href: 'https?:/u.test(markup) && /href: ABOUT_LINKS\.star/u.test(markup) && /href: item\.href/u.test(markup))
 }
 
 // A numeric summary, in the same `=== N passed, M failed ===` shape every other

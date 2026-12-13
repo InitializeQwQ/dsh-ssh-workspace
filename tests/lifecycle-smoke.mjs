@@ -32,7 +32,7 @@ if (!coreRoot) {
 skipWithoutRealPeers('lifecycle smoke', 'a real assembled DSH tree (@deepseek-ai/cordis, dsh-fs and dsh-tools)', {
   requires: ['@deepseek-ai/cordis', '@deepseek-ai/dsh-fs', '@deepseek-ai/dsh-tools'],
 })
-// Let the plugin's own requirePeer find the same tree (see lib/peers.js).
+// Let the plugin's own requirePeer find the same tree (see lib/core/peers.js).
 process.env.DSH_PEER_ROOT = [coreRoot, process.env.DSH_PEER_ROOT].filter(Boolean).join(path.delimiter)
 
 const pluginRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..')
@@ -55,12 +55,12 @@ const EXPECTED_TOOLS = [
   'ssh_workspace_reverse_forward',
 ]
 // Route paths the browser half must expose. Kept in step with ROUTES in
-// lib/routes.js: hosts, host save/delete/forget-key/disconnect/reconnect,
+// lib/routes/routes.js: hosts, host save/delete/forget-key/disconnect/reconnect,
 // test, ls, git-history, status, self-check, passthrough settings,
 // support-bundle, mount, unmount, enable, forward, unforward, the six
 // saved-forward routes (save/toggle/delete/remember/probe/settings), transfer,
-// download, download-tree, upload, upload-chunk, rename, delete, mkdir and
-// mutation-policy.
+// download, download-tree, upload, upload-chunk, rename, delete, mkdir,
+// create-file and mutation-policy.
 //
 // The number is pinned rather than derived on purpose: deriving it from ROUTES
 // would make "a route was added but never registered" pass, which is the thing
@@ -68,14 +68,14 @@ const EXPECTED_TOOLS = [
 // covers the other half — a path that IS in ROUTES but never reached the
 // web server — without giving up the acknowledgement this pin forces: adding a
 // route still turns the count assertion red until someone edits this number.
-const EXPECTED_ROUTES = 35
+const EXPECTED_ROUTES = 37
 
 // The one route that carries a bound on HOW MUCH of a repository it may read,
 // and the only one whose entire input is a Session id. Named here so that
 // dropping it from the table, renaming its path or registering it twice is a
 // failure with a readable label rather than an off-by-one in a count.
 const GIT_HISTORY_PATH = '/api/dsh-ssh-workspace/git-history'
-const ROUTES_MODULE = await import(pathToFileURL(path.join(pluginRoot, 'lib', 'routes.js')).href)
+const ROUTES_MODULE = await import(pathToFileURL(path.join(pluginRoot, 'lib', 'routes', 'routes.js')).href)
 
 let failures = 0
 let passes = 0
@@ -110,22 +110,26 @@ function webServerPlugin () {
 }
 
 function fsPlugin () {
+  // Signatures mirror `lib/core/host-shapes.js`: `installSeam()` probes them
+  // before installing, and a double with fewer parameters than the Host it
+  // stands in for would make the plugin report `failed` here for a reason that
+  // exists only in this file.
   return class StubFs extends FileSystem {
     constructor (ctx, config) { super(ctx, 'fs'); this.config = config ?? {} }
-    async resolve (p) { return { targetKey: `local:${p}`, displayPath: String(p) } }
+    async resolve (p, options) { return { targetKey: `local:${p}`, displayPath: String(p) } }
     processPath (t) { return String(t?.targetKey ?? '') }
     processPathFromHostPath (p) { return p }
     fileUrl (t) { return `file:///${this.processPath(t)}` }
     contains () { return true }
-    async stat () { return { version: 'v1', type: 'file', size: 3 } }
-    async lstat () { return { version: 'v1', type: 'file' } }
-    async readText () { return 'local contents' }
+    async stat (target, signal) { return { version: 'v1', type: 'file', size: 3 } }
+    async lstat (target, options) { return { version: 'v1', type: 'file' } }
+    async readText (target, signal) { return 'local contents' }
     async streamText () { return (async function * () { yield 'local' })() }
     async readBytes () { return new Uint8Array([1]) }
     async readByteRange () { return new Uint8Array([1]) }
-    async listDir () { return [] }
-    async writeText () { return { operation: 'update', version: 'v2', before: 'a', after: 'b' } }
-    async editText () { return { version: 'v2', before: 'a', after: 'b' } }
+    async listDir (target, signal) { return [] }
+    async writeText (target, content, expected, signal, sandboxPolicy) { return { operation: 'update', version: 'v2', before: 'a', after: 'b' } }
+    async editText (target, edit, expected, signal, sandboxPolicy) { return { version: 'v2', before: 'a', after: 'b' } }
     watch () { return Promise.reject(new Error('unsupported')) }
   }
 }

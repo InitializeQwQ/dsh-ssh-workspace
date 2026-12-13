@@ -6,7 +6,7 @@
 
 **Use a directory on an SSH host as a DSH workspace.**
 
-`read` / `write` / `edit` go straight over SFTP to read and write remote files —
+Go straight over SFTP to read and write remote files —
 no manual sync, no mount driver, no third-party filesystem.
 
 [![version](https://img.shields.io/github/package-json/v/InitializeQwQ/dsh-ssh-workspace)](https://github.com/InitializeQwQ/dsh-ssh-workspace)
@@ -17,7 +17,7 @@ no manual sync, no mount driver, no third-party filesystem.
 
 [简体中文](https://github.com/InitializeQwQ/dsh-ssh-workspace/blob/main/README.md) · **English**
 
-*This repository is a fork of [siqyka/dsh-ssh-workspace](https://github.com/siqyka/dsh-ssh-workspace). It is **not published to npm**; install it from this repository's URL (see Quick start).*
+*This repository is a fork of [siqyka/dsh-ssh-workspace](https://github.com/siqyka/dsh-ssh-workspace). It is **not published to npm**. Install it from this repository's URL (see Quick start).*
 
 </div>
 
@@ -54,27 +54,22 @@ and a host management panel out of the box
 
 ## Contents
 
-- [dsh-ssh-workspace](#dsh-ssh-workspace)
-  - [Contents](#contents)
-  - [Overview](#overview)
-    - [The problem it solves](#the-problem-it-solves)
-  - [Quick start](#quick-start)
-    - [Using a source checkout](#using-a-source-checkout)
-  - [Host management](#host-management)
-  - [Configuration](#configuration)
-    - [Host-path passthrough (`localPassthrough`)](#host-path-passthrough-localpassthrough)
-    - [LAN deployments (`allowLan`)](#lan-deployments-allowlan)
-  - [Agent tools](#agent-tools)
-  - [Capabilities](#capabilities)
-    - [Remote files](#remote-files)
-    - [Remote execution](#remote-execution)
-    - [UI integration](#ui-integration)
-    - [Selection, rename and delete](#selection-rename-and-delete)
-    - [Connection model](#connection-model)
-  - [Limitations](#limitations)
-  - [Implementation notes](#implementation-notes)
-  - [Documentation index](#documentation-index)
-  - [License](#license)
+- [Overview](#overview)
+- [Quick start](#quick-start)
+- [Host management](#host-management)
+- [Configuration](#configuration)
+  - [LAN deployments (`allowLan`)](#lan-deployments-allowlan)
+- [Agent tools](#agent-tools)
+- [Capabilities](#capabilities)
+  - [Remote files](#remote-files)
+  - [Remote execution](#remote-execution)
+  - [UI integration](#ui-integration)
+  - [Selection, rename and delete](#selection-rename-and-delete)
+  - [Connection model](#connection-model)
+- [Limitations](#limitations)
+- [Implementation notes](#implementation-notes)
+- [Documentation index](#documentation-index)
+- [License](#license)
 
 ## Overview
 
@@ -118,17 +113,13 @@ same error semantics.
 
 1. **Install**: open the official desktop client and go to the **Plugins** page under
    **Settings** (or the plugins entry in the left navigation bar);
-2. **Enter the source**: Since this repo is a fork, this plugin is **not published to npm**. Paste this repository's
-   URL into the plugin manager's install field and install:
-   `https://github.com/InitializeQwQ/dsh-ssh-workspace`
-   (the plugin manager installs its dependencies such as `ssh2` for you; for hacking on
-   the source or an offline install, see the next section)
+2. **Install this fork** by pasting `https://github.com/InitializeQwQ/dsh-ssh-workspace` into the install field and clicking **Install**. The plugin manager installs dependencies including `ssh2`.
 3. **Restart**: restart the client once installation finishes, and you're ready to go.
 
 From there:
 
 ```
-Confirm your hosts in the "Remote Workspaces" panel (add one if needed)
+Add a host in Remote Workspaces and wait for Connected
         │
         ▼
 "Add workspace → New remote workspace": pick a host, browse the remote directory, mount
@@ -147,26 +138,25 @@ npm ci          # ssh2 is a direct dependency and does not arrive with a clone
 ```
 
 Then point the DSH profile at this checkout — the dependency name is still the package
-name `@initializeqwq/dsh-ssh-workspace`; either `link:` this directory or `npm pack` and use
+name `@initializeqwq/dsh-ssh-workspace`. Either `link:` this directory or `npm pack` and use
 `file:` — and restart the host. The exact steps are in
 [development.md](https://github.com/InitializeQwQ/dsh-ssh-workspace/blob/main/docs/development.md).
 
 ## Host management
 
-Host records live in `$DSH_HOME/dsh-ssh.json`; when that file is absent, the plugin
-falls back to concrete `Host` blocks in `~/.ssh/config`. So **hosts you have already
-configured need no re-entry**.
+Host records live in `$DSH_HOME/dsh-ssh-workspace/dsh-ssh.json` (older versions used
+`$DSH_HOME/dsh-ssh.json`, which is still read and migrated into the subdirectory on the
+first write); when that file is absent, the plugin falls back to concrete `Host` blocks
+in `~/.ssh/config`. So **hosts you have already configured need no re-entry**.
 
-In Remote Workspaces, choose **Add** and select a host from `~/.ssh/config`.
-The plugin saves the alias in `$DSH_HOME/dsh-ssh.json` and reads the connection
-settings from SSH config. Choose **Set up manually** to create a host directly,
-then use the host’s details to edit or delete it. When the same name exists in both, the store wins. **Every
-`~/.ssh/config` block that resolves is listed**, including ones that only bind a key for
-`git push` such as `github.com` — which entries are worth using as a remote workspace is
-your call; mounting one of them fails with a reason, because there is no login shell.
-Passwords / key
+In Remote Workspaces, choose **Add** and search by alias, address or username to import a host from `~/.ssh/config`. The plugin saves the alias and reads the SSH settings at connection time. To add a host manually, choose **Set up manually** at the bottom of the picker, enter the host and authentication details, and save. Both methods connect immediately and enable automatic reconnection on startup.
+
+Turn the connection switch off to disconnect and cancel automatic reconnection. Open **⋯** to reconnect or use the pencil in **Host details** to edit the host. Saving an imported host creates a local entry that takes precedence over the same SSH alias. The plugin leaves `~/.ssh/config` untouched.
+
+The store preserves unknown fields and uses atomic writes. Passwords / key
 passphrases are **encrypted** in that store's `secrets` section (AES-256-GCM, key in
-`$DSH_HOME/dsh-ssh.key`, owner-only) and are never sent back to the browser; leaving them
+`$DSH_HOME/dsh-ssh-workspace/dsh-ssh.key`, owner-only; the old key is still read) and are
+never sent back to the browser; leaving them
 blank while editing keeps the current value. Deleting a
 host does not automatically unmount its mounted workspaces, but those workspaces
 become inaccessible since the host no longer exists.
@@ -195,77 +185,9 @@ become inaccessible since the host no longer exists.
 | `engine.reconnect.maxAttempts` | `0` | Attempt limit; `0` means unlimited |
 | `engine.reconnect.jitter` | `0.2` | Downward-only jitter ratio, so several hosts do not reconnect in lockstep; never exceeds the ceiling |
 
-> All four `engine` entries are optional (invalid values fall back to the defaults) and rarely need tuning.
+> All `engine` entries are optional (invalid values fall back to the defaults) and rarely need tuning.
 
-### Host-path passthrough (`localPassthrough`)
-
-An `ssh://` session treats every absolute path as **remote-absolute**. Chat attachments, however,
-live on the machine running DSH, so their handle path needs an exception:
-
-```yaml
-# The defaults; usually no need to write this out
-localPassthrough:
-  - $DSH_HOME/attachments
-  - $DSH_HOME/plugins
-```
-
-- Only **host absolute prefixes** are accepted. `$DSH_HOME`, `${DSH_HOME}`, and a leading `~`
-  are expanded; any other variable, a relative path, or an `ssh://` prefix is warned about and
-  ignored.
-- A matching path goes through the host backend; an unmatched absolute path stays remote, even
-  when a same-named file happens to exist locally (there is no `stat` / existence probe).
-- Matching is lexical: `attachments/../dsh-ssh.json` normalizes out of the prefix and does not
-  match; symlinks are not resolved.
-- **The write fence is unchanged**: passthrough chooses a world, it does not add the prefix to any
-  local writable root; `read-only` / `workspace-write` still apply.
-- Do not add the whole `$DSH_HOME` — it holds `dsh-ssh.json`, `dsh-ssh.key`, and session data; the
-  plugin refuses that prefix. If the remote host has the same prefix, the local passthrough wins;
-  this trade-off is deliberate.
-- **A host path you name with `@` also passes through**: writing `@F:\123.txt` or
-  `@"C:\Users\me\a b.txt"` in a message records that spelling in the plugin's reference
-  table (shared by the sessions of this DSH process), so the model reads it locally. Only
-  **Windows drive / UNC** spellings are accepted (a POSIX remote has no drive letters, so there is
-  no ambiguity); `@src/a.js` and `@/tmp/x` remain workspace or remote references. The table is
-  capped at 256 entries, oldest evicted first. The whole `$DSH_HOME` stays refused even when
-  named with `@` (it holds the SSH key and stored host secrets).
-- **Naming a host path explicitly with a scheme**: `local:/Volumes/SSD/a.md` (POSIX) and
-  `local:F:\123.txt` (Windows) always read on this machine; the path is the absolute path
-  after the prefix. The prefix name is `localPassthroughScheme` and is edited in the panel's
-  "File reference settings" zone, in its "Explicit file reference scheme" block (the input's own
-  accessible name stays "Host scheme"), taking effect on save (no restart). A scheme you did not
-  enable is **refused loudly** (`FS_PERMISSION_DENIED`) rather than quietly retried as a
-  remote path; `ssh:` is reserved and cannot be configured. **Only one prefix can be configured
-  at a time**: saving a different name replaces it wholesale, and the old one stops working
-  immediately — the two are never listed side by side. The name needs at least **3 characters**
-  (one character would compete with a Windows drive letter such as `c:/x`); `file:`, `sftp:`,
-  `dsh-app:` and the common URL schemes are reserved as well (`file:///` is the URI this plugin
-  writes for *remote* paths, so one spelling cannot mean both machines). The prefix NAME is
-  case-insensitive; the path after the colon follows the platform (case-insensitive on Windows,
-  case-sensitive on macOS/Linux). The prefix unlocks the spellings
-  it names and the `@` references — it never turns a bare `F:\123.txt` or `/tmp/x` into a host
-  read.
-- **Remote first, host copy on a miss (optional)**: with "fall back to this machine when the
-  remote lacks it" checked, a POSIX absolute path such as `@/Volumes/SSD/PARAMS.md` still
-  resolves remotely first. Only when the remote **really reports it absent** does the plugin
-  try the host copy once, appending a `[ssh-workspace]` note that names the source. The
-  fallback covers reads only (`read` / `read_image` / `streamText` / `lstat`); writes, `glob`,
-  `grep` and directory listings **never** fall back. Unchecking it restores "every POSIX
-  absolute path is remote".
-- `false` or `[]` disables it; restart DSH after changing it. The defaults follow `$DSH_HOME`
-  (`~/.dsh` when unset).
-- **Passthrough has a boundary, and the boundary is `ctx.fs`**: the host's official
-  `read` / `write` / `edit` / `read_image` and `node:fs` go through that seam, so they pass.
-  **Reads that do not go through `ctx.fs` still fail.** In this deployment dsh-ops'
-  `inspect_local_file` / `read_files` / `glob` / `grep` spawn a host worker process with the
-  session cwd, so an `ssh://` cwd fails every time (`EXECUTOR_UNAVAILABLE`, text mentions
-  `only git and ripgrep`; `ops_bash` with a `workdir` reports `invalid workdir`); the host's
-  `glob` / `grep` spawn `rg` directly and stay remote. Under the ops preset `read` is replaced
-  by `inspect_local_file`, so a host file is unreadable on that path — that is expected. This
-  is a structural upstream mismatch, not an authorization denial, and retrying does not help:
-  switch entry points — read remote content with `ssh_workspace_exec` / `ssh_workspace_shell`,
-  and read a host file by uploading it to that host's `/tmp` with `ssh_workspace_transfer` and
-  reading it there. See
-  [troubleshooting.md](./docs/troubleshooting.md#直通了为什么还是读不到).
+> The full rules for the `localPassthrough` fields above (prefix matching, `@` references, explicit schemes, remote-first fallback, and the "`ctx.fs` boundary") are in [docs/features.md → "Host-path passthrough"](https://github.com/InitializeQwQ/dsh-ssh-workspace/blob/main/docs/features.md#本机路径直通localpassthrough).
 
 ### LAN deployments (`allowLan`)
 
@@ -303,91 +225,65 @@ See [SECURITY.md](https://github.com/InitializeQwQ/dsh-ssh-workspace/blob/main/S
 | `ssh_workspace_shell` | Run a command in a **persistent** remote shell; state survives between calls |
 | `ssh_workspace_transfer` | Copy a file between this machine and the host (SFTP, bytes never enter the conversation) |
 | `ssh_workspace_forward` | Map a remote port to this machine and return an openable URL |
-| `ssh_workspace_unforward` | Close a port mapping and release the local port |
+| `ssh_workspace_reverse_forward` | Make the remote host listen on a port and forward connections back to this machine (`ssh -R`), so a remote browser or colleague can reach a local service |
+| `ssh_workspace_unforward` | Close a port mapping and release the local port (forward and reverse) |
 
 > For tool parameters, return fields, and error semantics, see [docs/tools.md](https://github.com/InitializeQwQ/dsh-ssh-workspace/blob/main/docs/tools.md).
 
 ## Capabilities
 
-> The complete inventory by domain (dependencies, degradation, limits included) is in [docs/features.md](https://github.com/InitializeQwQ/dsh-ssh-workspace/blob/main/docs/features.md).
+> The complete inventory by domain (dependencies, degradation, limits included) is in [docs/features.md](https://github.com/InitializeQwQ/dsh-ssh-workspace/blob/main/docs/features.md); UI details are in [docs/ui.md](https://github.com/InitializeQwQ/dsh-ssh-workspace/blob/main/docs/ui.md).
 
 ### Remote files
 
-| Capability | Details |
-| --- | --- |
-| Full error semantics | `read` / `write` / `edit` run entirely over SFTP, with `FS_STALE_VERSION`, `FS_NOT_OBSERVED`, `FS_AMBIGUOUS_EDIT`, `FS_NOT_TEXT`, `FS_TOO_LARGE`, `FS_NOT_FOUND`, and so on |
-| Atomic writes | A write first lands in a staging file in the same directory, then replaces the target. OpenSSH's `posix-rename@openssh.com` is preferred; when the server doesn't support it, the plugin degrades to "delete, then rename" (no longer atomic in that case) |
-| Line-ending fidelity | Editing a CRLF file won't rewrite it to LF |
-| Binary and encoding | Text reads reject NUL / invalid UTF-8; `readBytes` returns raw bytes |
-| Write fence | Remote writes may only land inside a mounted remote workspace; anything outside returns `FS_OUTSIDE_WORKSPACE`. **The `read-only` mode also blocks remote writes** (`FS_SANDBOX_DENIED`). Reads are unrestricted |
-| Large files stream | Previews and `read` stream remote files in 256 KiB chunks instead of loading the whole file into memory |
-| Host-path passthrough | Host-absolute paths — such as non-image chat attachments — keep their local meaning inside an `ssh://` session (`read` / `read_image` / `node:fs`). By default only `$DSH_HOME/attachments` and `$DSH_HOME/plugins` pass through; every other absolute path stays remote, and matching never probes existence. A Windows drive/UNC path the user names with `@` in a message also passes through, and an explicit `local:/abs/path` names this machine (the prefix name is configurable); a scheme you did not enable is refused rather than guessed at |
-| Remote changes auto-refresh | Remote `inotifywait` push events are preferred (immediate, not bound by mtime precision); without it the plugin falls back to polling — about every 2 seconds, backing off while idle (after 15 quiet rounds to 5 s, after 30 to 10 s) and snapping back to 2 s on any change. On the polling path SFTP metadata has no sub-second timestamps, so consecutive rewrites of equal size within the same second may not trigger a refresh; additions, removals, and renames always do |
+See [features.md → II. File reads and writes](https://github.com/InitializeQwQ/dsh-ssh-workspace/blob/main/docs/features.md#二文件读写)
+
+- **Full error semantics** — `read` / `write` / `edit` run entirely over SFTP, with explicit codes for stale versions, type errors, out-of-root writes, and so on
+- **Atomic writes** — A staging file in the same directory is replaced in place; `posix-rename@openssh.com` is preferred, degrading to delete-then-rename where unsupported
+- **Line-ending fidelity** — Editing a CRLF file won't rewrite it to LF
+- **Binary and encoding** — Text reads reject NUL / invalid UTF-8; `readBytes` returns raw bytes
+- **Write fence** — Writes may only land inside a mounted remote workspace; read-only sessions block writes too, reads are unrestricted
+- **Large files stream** — Previews and `read` stream in 256 KiB chunks instead of loading the whole file
+- **Host-path passthrough** — Host-absolute paths such as chat attachments keep their local meaning in an `ssh://` session; other absolute paths stay remote and existence is never probed
+- **Remote changes auto-refresh** — inotifywait push events are preferred; without it polling runs about every 2 s and backs off while idle
 
 ### Remote execution
 
-| Capability | Details |
-| --- | --- |
-| Shell commands follow the workspace | With an `ssh://` session workspace, the `pwsh` / `bash` tools run on the remote host under POSIX shell semantics — one-shot commands, background jobs, timeouts, and cancellation all work through DSH's process contract; local `workdir` commands are unaffected |
-| glob / grep search the remote | They invoke **ripgrep (`rg`) on the remote host** and return real remote results; when ripgrep isn't installed there, the command fails clearly with an install hint (exit code 127) |
-| Change tracking goes remote | The "Changes" (deliverables) panel uses **remote git** for per-turn snapshots and diffs — files changed by remote shell commands show up too (+N/−N, click through to the diff); when git isn't installed remotely this capability quietly turns itself off and nothing else is affected. **Per-file before/after text is unavailable for remote edits**: the Host's whole-file capture (`captureFile()` in `dsh-workspace-changes`) opens `ctx.fs.processPath(target)` with `node:fs`, and for a remote target that is the **remote** path — both captures read as `absent`, `sameCapture()` calls them equal, and the record is dropped. The capture never calls `ctx.fs`, so the plugin cannot substitute a read; instead it refuses to let the drop be silent and records one `degraded` entry in the status diagnostics ring on the first remote write (`ctx.logger` has no exporter in this deployment — see [development.md](docs/development.md)). The change **list** is unaffected |
-| PTC / `run_code` works | Programmatic-tool-calling presets such as `ops-ptc` run the program in a **host-side Node worker**. Its cwd would be the session's `ssh://` spelling: it cannot even start (the remote subprocess bridge only admits git / rg) and could never be `chdir`-ed into. The plugin swaps the PTC `spec.cwd` for the local substitute directory, so **the program runs while every tool call it makes still executes remotely**; the program's own `process.cwd()`, relative `import()` and direct `node:fs` resolve against a local scratch directory — pass paths to tools explicitly. See [troubleshooting.md](docs/troubleshooting.md) |
+See [features.md → III. Remote execution](https://github.com/InitializeQwQ/dsh-ssh-workspace/blob/main/docs/features.md#三远端执行)
+
+- **Shell commands follow the workspace** — `pwsh` / `bash` run on the remote host under POSIX semantics in an `ssh://` session
+- **glob / grep search the remote** — They invoke ripgrep on the remote host and fail clearly with an install hint when it is absent
+- **Change tracking goes remote** — Remote git provides snapshots and diffs, and turns itself off when git is not installed
+- **PTC / `run_code` works** — The program runs in a host-side worker while every tool call it makes still executes remotely
 
 ### UI integration
 
-| Capability | Details |
-| --- | --- |
-| New sessions work | The host's own `node:fs/promises` calls (the session controller's `mkdir`, the workspace registry's `realpath` / `stat`) also route `ssh://` paths over SFTP, and `node:path.isAbsolute` treats `ssh://` spellings as absolute — so you can create a session directly in a remote workspace |
-| Automatic remount after restart | Registered `ssh://` workspaces are remounted from the persisted registry on next launch |
-| Switched-on hosts reconnect on startup | Turning a host's connection switch on records the intent (the top-level `autoConnect` array in `dsh-ssh.json`), and the plugin reconnects those hosts serially when it next activates — no click needed. A **newly added host is already switched on when it is created** (see "Host management panel"), so it is restored too; only hosts that were never switched on (hand-written into the store, or added before this version) are not dialed. The switch shows the **intent**: during the startup handshake it is already on and the status line reads "Connecting…", turning into "Connected" once the link is up, so a restart no longer looks like the setting was lost. A switched-on host also survives the idle sweeper, so it does not drop off after thirty quiet minutes, and the background reconnect loop keeps healing it; switching it off (disconnect), deleting it, or removing it from the list cancels the intent |
-| Sidebar groups repaired in place | After disable → restart → enable there is no second restart needed to see the sessions: the compensation rebuilds the Host's session index and re-announces workspace membership, and the browser half then pulls one fresh session baseline (cold sessions have no pushable event). See [troubleshooting.md](docs/troubleshooting.md) |
-| The "Workspace Files" sidebar works | The file tree lists the remote directory directly and text previews are read over SFTP; `fs.fileUrl` returns the canonical `file:` URI of the **remote execution world** per the `dsh-fs` contract |
-| `@` file references work remotely | The chat input's `@` completion draws candidates from the **remote** tree (recursive index + fuzzy ranking; queries containing `/` browse level by level; directory symlinks are never followed). A selection inserts `@relative/path`, and the model's `read` opens exactly that remote file |
-| Drag or right-click a file onto the task | Files and folders in the tree can be **dragged straight onto the chat input** (dashed highlight while hovering; releasing inserts the reference chip) or picked via **right-click → "Add to task"** — both produce exactly what an `@` completion selection would |
-| Drop system files onto the tree | Dragging files from the OS file manager onto a **remote** Files tree uploads them; the drop point decides the target directory (a directory row is itself, a file / `other` row means its parent, blank space inside an expanded directory belongs to that directory, while tree body and header / path label mean the root). Folders are refused with one notice and never walked; a local tree refuses explicitly, and a drop outside the tree keeps DSH's own attachment behavior. See [ui.md](docs/ui.md#从系统拖入文件上传) |
-| "Add workspace" gets a remote entry | DSH's "Add workspace" button becomes a two-step anchored menu: pick "New local workspace" or "New remote workspace", then follow that branch. The local branch renders the **installed browse panel itself** (same component, same locale and listing calls; deployments without an in-app browser fall back to `pickDirectory()`); the remote branch is choose a host → browse the remote directory level by level → confirm the mount (unwritable directories produce a warning and refuse creation); the path box **follows the draft as you type** — no Enter needed to probe a path: a prefix inside the shown directory narrows locally with no round trip, another directory is listed once after a 200 ms pause, and a fully typed name only narrows to that row (a trailing slash, Enter or a double click opens it) |
-| Recent commit history under the change-request tab | The official Forge panel gains a read-only recent-commit strip in its lower half (same tab, no extra tab): the plugin shadows that slot entry by the official tab key, keeps the official component on top and renders its own history block below; a read-only host route `GET /api/dsh-ssh-workspace/git-history` serves it, accepting only the session's own working directory and running a fixed-argv `git log`. **Clicking the title row folds the whole strip** down to just the "Recent commits" heading, and the fold state is remembered in the page's `localStorage` across tab switches, reloads and host restarts; the official panel's copy seat is bound from the official entry's own namespace (binding the package id used to paint the upper half in raw i18n keys). **The panel's own git measurement works on remote workspaces too**: under `workspace-write` / `read-only` the `ctx.sandbox.confine()` windows-acl wrapper is fronted by the desktop executable (not `node`), and the remote bridge now recognises it by identity with `process.execPath` and strips it, instead of failing the whole panel with `cannot run "…DeepSeek Harness.exe" with a remote cwd`. See [commit-history.md](docs/commit-history.md) |
-| Remote workspaces wear a dedicated mark | Workspaces created by this plugin show the plugin's remote mark instead of the plain folder icon in sidebar rows, the workspace picker, and the session page's workspace button |
-| Host management panel | Add / edit / delete hosts (key paths, auth method, notes, …); changes take effect immediately and drop that alias's old connection. Every host exposes the **same four menu actions** (host details / reconnect / forget host key / delete or remove from list); editing lives in the details dialog's pencil. The old per-host "allow new workspaces" switch is gone — whether a host is usable is decided by its **connection switch** alone. `~/.ssh/config` hosts are shown read-only. **Adding a host switches it on and connects it right away** (the entry and the intent are one write, and the fresh card reads "Connecting…"). Editing an existing host leaves its switch alone. **The connection switch is also a durable intent**: a host switched on is reconnected on the next DSH start, and switching it off cancels that. "Reconnect" immediately tries to connect, saves the host for automatic connection on future starts, and reuses any live session. The result appears in a toast with a retry action on failure. Connection state is shown inline after the host name — **a failed attempt shows a red dot and "Connection failed"** with the cause underneath and the retry countdown beside it (a host whose switch is off always reads "Not connected") — and dropping a connection also tears down that host's port forwards |
-| Directory browser dialog | A host card's "Browse directory" walks the remote tree level by level and can "Mount this directory" in place; the listing shows **directories first, then files** (a file row is context only and cannot be entered); its path box shares the **follow-as-you-type** behaviour with "New remote workspace" (`usePathDraftPreview`), and the mount target is always the directory the listing describes; a listing is one combined remote `ls` (capped on the remote side, so a tens-of-thousands-entry `/tmp` lists immediately). **Browse and mount only** — no upload, download, or inline queue (transfers live in the tree row menu and the file panel header) |
-| The "Workspace files" sidebar | DSH's own file tree lists the remote directory; text previews are read over SFTP; `fs.fileUrl` returns a canonical `file:` URI in the remote execution world |
-| Row menu: new folder / rename / delete | DSH's tree row menu provides rename and delete: remote rows AND **local rows** can be renamed (rename only, never a move) and deleted (a directory goes with its subtree, after a confirmation); an existing target is refused; a failure leaves the row untouched; F2 / Delete invoke the same action. A **remote directory row** also offers "New folder", backed by `POST /mkdir` (parent path plus a single-segment name; out-of-root, read-only, detached and duplicate targets are refused before any write); success re-lists the directory and selects the new row. A local directory row does not: local creation goes through the blank-space menu below, so the two entries never overlap. The row menu is 220px, single-line, at most eight items and three rules (task | transfer/copy | download-to-machine | new-folder/rename/delete). Labels are fixed and carry no count: delete is always "Delete" and download is always "Download to this machine"; how many rows the action covers is decided by `resolveTargets`, and the count appears in the delete confirmation and the download destination dialog |
-| Blank-space menu (local workspaces) | Right-clicking empty space in a local workspace's Files tree opens a menu with exactly two items: "New folder" and "Copy path". The target is the directory that empty space belongs to — the expanded directory whose nested list contains it, otherwise the tree root — and it must be inside that root. Creating uses the same `POST /mkdir` local branch (a single-segment name; out-of-root, read-only and duplicate targets are refused before any write) and selects the new row afterwards; "Copy path" is always available, and a read-only session disables only creation. Remote workspaces keep their own blank-space menu. |
-| Uploads / downloads from the file panel | Uploading is offered only by the file tree's row menu ("Upload a file here", remote rows only). The "Workspace Files" panel header keeps a single tray-arrow icon entry that stays visible even with an empty queue — **only while the panel shows a remote `ssh://` workspace**; a local listing keeps DSH's own header — idle it is the bare mark, and while a transfer is queued or running it turns blue and wears an aggregate progress ring (the count lives in its accessible name), opening the progress popover (per-item progress, speed and a progress bar, cancel, clear finished; running items first, settled newest first). The host's own right-hand tree stays the host's component — the plugin does not touch its JSX, it only layers multi-select on top (see below) |
+See [features.md → VI. UI integration](https://github.com/InitializeQwQ/dsh-ssh-workspace/blob/main/docs/features.md#六界面集成) and [ui.md](https://github.com/InitializeQwQ/dsh-ssh-workspace/blob/main/docs/ui.md)
+
+- **New sessions work** — The host's `node:fs/promises` routes `ssh://` paths over SFTP, so a session can be created directly in a remote workspace
+- **Automatic remount after restart** — Registered workspaces are restored from the persisted registry on next launch
+- **Sidebar groups repaired in place** — Disable → restart → enable needs no second restart to see the sessions
+- **The "Workspace Files" sidebar works** — The tree lists the remote directory directly and previews are read over SFTP
+- **Editing a file in the browser** — The preview header's pencil opens an in-place editor with two-token conflict protection, multiple tabs that keep drafts, and a 2 MiB cap
+- **`@` file references work remotely** — Completion candidates come from the remote tree and a selection inserts `@relative/path`
+- **Drag or right-click a file onto the task** — Tree rows can be dragged onto the chat input or added via right-click, equivalent to an `@` selection
+- **Drop system files onto the tree** — The drop point decides the target directory; folders and local trees are refused
+- **"Add workspace" gets a remote entry** — A two-step local/remote menu; the remote branch picks a host, browses directories, and mounts
+- **Recent commit history under the change-request tab** — A read-only history strip is appended to the official panel's lower half, collapsible by clicking the title with the state remembered
+- **Remote workspaces wear a dedicated mark** — Sidebar rows, the picker, and the session's workspace button show the remote mark
+- **SSH connections** support manual setup, SSH config imports, automatic connection on startup and manual reconnection. Disconnecting closes active forwards and retains saved rules.
+- **Directory browser dialog** — Walk the remote tree level by level and mount in place; browse and mount only
+- **Row menu: new folder / rename / delete** — Remote and local rows can be renamed or deleted; remote directory rows also offer "New folder"
+- **Blank-space menu (local workspaces)** — Exactly two items, "New folder" and "Copy path", targeting the directory the blank space belongs to
+- **Uploads / downloads from the file panel** — Upload lives in the remote row menu; the panel header's tray icon opens the progress popover
 
 ### Selection, rename and delete
 
-**Entry**: multi-select lives directly in the host's own "Files" tab — no dialog, no plugin tab. The plugin does not take over that tree (it is the host's DOM) — it only adds classes of its own and delegates clicks and keys at the document level, so highlight, Ctrl/Shift, arrow keys and right-click semantics work *in the host's tree*.
-
-| Gesture | Result |
-| --- | --- |
-| Click a directory | Enter it and clear the selection and anchor |
-| Click a file | **Select it AND open it** (navigation passes through; only a modified click swallows it) |
-| Ctrl/Cmd+click | Toggle the row; **a directory is selected, never entered** |
-| Shift+click | Range from the anchor to the row; **the first Shift seeds the anchor**, so two consecutive Shift+clicks select a range without a preceding ordinary click (which would open a file preview); **a directory is selected, never entered**; the anchor does not move |
-| Ctrl/Cmd+Shift+click | Append that range to the existing selection |
-| Right-click (outside the selection) | Collapse the selection to that row, then open the menu; never opens the file |
-| Right-click (inside the selection) | Keep the whole selection; the label stays the same, the scope is the batch |
-| Ctrl/Cmd+right-click | Toggle that row, then open the menu |
-| Shift+right-click | Extend the range from the anchor, then open the menu |
-| Click empty space / Esc | Clear the selection (Esc keeps the keyboard cursor) |
-| Ctrl/Cmd+A | Select all, directories included |
-| ↑/↓, Home/End | Move the cursor and select; Shift extends; Ctrl+↑/↓ moves the cursor only |
-| Enter | Enter the directory under the cursor |
-| F2 / Delete | Rename / delete the cursor row or the selected rows |
-
-Selected rows are painted with a background fill and the cursor row with an outline; **no row renders a checkbox and there is no "selection mode" switch, and no batch bar floats under the tree**. Right-clicking inside a multi-row selection keeps the batch, but the menu label does not change with the count — the scope follows the selection, and it reuses the one transfer queue instead of growing a second one. With more than one target the item first confirms (stating how many items will be downloaded) and then **asks for the destination directory once** before enqueuing the whole batch: the directory comes from the browser's directory handle, else the host's directory picker, else per-file save dialogs — cancelling the picker cancels the batch rather than degrading into N dialogs. The new "Rename" and "Delete" items work for remote rows AND **local workspace rows**: a rename happens **inline on the row** (the name becomes an input; Enter commits, Esc cancels, a refused name keeps the field open and marked invalid), never moves an entry and refuses an existing target; deleting a directory removes its subtree after a confirmation that names the count, the first few entries and the irreversibility; a failure is not optimistically rendered — the list keeps its old state and the reason is shown.
+Multi-select lives directly in the host's own "Files" tree — no extra dialog or tab. Selected rows get a background fill and cursor outline; there are no checkboxes, no "selection mode" switch and no batch bar, and menu labels stay fixed while their scope follows the selection. The full gesture set (click, Ctrl/Cmd, Shift, right-click, arrow keys, F2/Delete) and the `resolveTargets` rule are in [ui.md → interaction details](https://github.com/InitializeQwQ/dsh-ssh-workspace/blob/main/docs/ui.md#交互细节) and [features.md → VI. UI integration](https://github.com/InitializeQwQ/dsh-ssh-workspace/blob/main/docs/features.md#六界面集成).
 
 ### Connection model
 
-One long-lived connection per alias — one always-open SFTP channel, with shell
-commands opening exec channels on the same connection; recycled after 30 minutes idle
-(never while an operation is in flight).
-
-The first connection records the server's host-key fingerprint (trust on first use);
-a later key that differs is **refused** with both fingerprints in the message — a guard
-against man-in-the-middle attacks. After a legitimate host reinstall, "Forget host key"
-in the panel re-trusts on next connect.
+One long-lived connection per alias — an always-open SFTP channel plus exec channels for shell commands — recycled after 30 minutes idle, never mid-operation. The first connection records the host-key fingerprint (TOFU); a later mismatch is refused, and a legitimate reinstall re-trusts via "Forget host key" in the panel. See [features.md → VII. Hosts and security](https://github.com/InitializeQwQ/dsh-ssh-workspace/blob/main/docs/features.md#七主机与安全).
 
 ## Limitations
 
@@ -407,46 +303,14 @@ Explicitly **not supported**:
 
 ## Implementation notes
 
-<details>
-<summary><b>Expand: the six core implementation paths</b> (no second fs service, bridging host built-ins, taking over ctx.subprocess, localizing the sandbox root, localizing the PTC worker, workspace registration bypassing realpath)</summary>
+The six core paths in one line each; the full mechanics are in [docs/architecture.md](https://github.com/InitializeQwQ/dsh-ssh-workspace/blob/main/docs/architecture.md).
 
-<br>
-
-- **No second `fs` service**: remote methods are installed directly onto the
-  deployment's already-mounted `ctx.fs` instance as own properties, and all other
-  methods forward unchanged to the original backend (bound to its original receiver).
-  Installation order doesn't matter.
-- **Bridging the host's built-in modules**: `node:fs/promises` `mkdir` / `stat` /
-  `lstat` / `realpath` / `readdir` and `node:path.isAbsolute` special-case `ssh://`
-  spellings (including `syncBuiltinESMExports`), so calls that happen before any agent
-  exists — creating sessions, registering workspaces — also go over SFTP. `node:path`
-  `resolve` / `join` / `relative` understand `ssh://` too (change tracking folds git's
-  repository paths with them), `copyFile` / `open` / `rm` serve snapshots and
-  captures, and `readdir` serves `@` completion's remote directory scans.
-- **Taking over `ctx.subprocess`**: subprocesses whose `cwd` is `ssh://` run on the
-  remote host — glob / grep's ripgrep and change tracking's git both take this route
-  (every other spawn forwards unchanged); the command whitelist, POSIX script
-  assembly, and handle contract (`done` / `collected` / `terminate` ladder) match the
-  local runtime.
-- **Localizing the sandbox root**: every host command path runs
-  `ctx.sandbox.confine()` first, and the `workspaceRoot` it receives is the session's
-  `ssh://` spelling — which the Windows ACL provider resolves as a HOST path, fails
-  with `ENOENT`, and closes the door, so no command ever starts. Taking over `confine`
-  swaps only the remote root for a real local directory (`mode` / `sessionId` carried
-  through untouched) and leaves `sandboxPolicy.resolve` alone — that spelling is what
-  the `workspace-write` session-scope fence compares against.
-- **Localizing the PTC worker**: programmatic tool calling (`run_code` / `ops-ptc`) does not call
-  tools directly — the host's own Node worker runs the program. That worker's cwd was the
-  session's `ssh://` spelling: the remote bridge refuses to spawn anything but git / rg, and
-  even if it did, the worker could never `chdir` into it. Taking over
-  `ctx.ptcRuntime.resolve` swaps only the spec's remote cwd for the substitute root, fixing
-  both the spawn and the pre-evaluation `chdir`; the tools the program calls still run
-  remotely.
-- **Workspace registration bypasses `realpath`**: it goes through
-  `createCanonical()`, preserving full persistence and ordered writes while bypassing
-  the host's `realpath` assertion.
-
-</details>
+- **No second `fs` service** — Remote methods are installed onto the already-mounted `ctx.fs`; everything else forwards unchanged
+- **Bridging the host's built-in modules** — `node:fs/promises` and `node:path` special-case `ssh://` so calls made before any agent exists also go over SFTP
+- **Taking over `ctx.subprocess`** — Subprocesses whose `cwd` is `ssh://` run remotely (ripgrep / git) with the same handle contract as local ones
+- **Localizing the sandbox root** — Only the remote root `confine` receives is swapped for a real local directory; the session-scope fence is untouched
+- **Localizing the PTC worker** — Only the cwd returned by `ptcRuntime.resolve` changes; the tools the program calls still run remotely
+- **Workspace registration bypasses `realpath`** — It goes through `createCanonical()`, preserving persistence and ordered writes
 
 ## Documentation index
 
@@ -458,12 +322,10 @@ Explicitly **not supported**:
 | [hosts.md](https://github.com/InitializeQwQ/dsh-ssh-workspace/blob/main/docs/hosts.md) | Host configuration & auth: storage format, `~/.ssh/config` fallback, panel management |
 | [tools.md](https://github.com/InitializeQwQ/dsh-ssh-workspace/blob/main/docs/tools.md) | Agent tool reference: the 11 `ssh_workspace_*` tools (including `reverse_forward`) |
 | [ui.md](https://github.com/InitializeQwQ/dsh-ssh-workspace/blob/main/docs/ui.md) | UI guide: the panel, the dual "Add workspace" entry, remote-workspace marks, the port-forward and persistent-shell sections, the file-reference section |
-| [forward-persistence.md](https://github.com/InitializeQwQ/dsh-ssh-workspace/blob/main/docs/forward-persistence.md) | Port-forward persistence: intent vs. fact, the two disconnect paths agreeing, auto-start |
 | [development.md](https://github.com/InitializeQwQ/dsh-ssh-workspace/blob/main/docs/development.md) | Development, debugging & release: source layout, dependency resolution, packaging |
 | [upstream-workarounds.md](https://github.com/InitializeQwQ/dsh-ssh-workspace/blob/main/docs/upstream-workarounds.md) | Upstream workaround register: host defects, the one-line fix, the self-retiring signal, and the removal steps |
 | [upstream-workaround-pattern.md](https://github.com/InitializeQwQ/dsh-ssh-workspace/blob/main/docs/upstream-workaround-pattern.md) | **The retirement pattern for upstream workarounds**: when it applies, the seven pieces, tri-state probing, a reachable notification channel, anti-patterns, and its cost boundary |
 | [troubleshooting.md](https://github.com/InitializeQwQ/dsh-ssh-workspace/blob/main/docs/troubleshooting.md) | Troubleshooting & FAQ: error semantics, connection issues, known limitations |
-| [optimization-and-future03.md](https://github.com/InitializeQwQ/dsh-ssh-workspace/blob/main/docs/optimization-and-future03.md) | **Optimization items & future work (volume 3, the single ledger)**: what is still open, explicit non-goals, upstream blockers, verification gaps, and an index of closed IDs; volumes 1 and 2 were merged here |
 | [CONTRIBUTING.md](https://github.com/InitializeQwQ/dsh-ssh-workspace/blob/main/CONTRIBUTING.md) | Contributing: environment, the three test tiers, code conventions, before you ship |
 | [SECURITY.md](https://github.com/InitializeQwQ/dsh-ssh-workspace/blob/main/SECURITY.md) | Security policy: how credentials are stored, host-key verification, known boundaries, reporting |
 | [CHANGELOG.md](https://github.com/InitializeQwQ/dsh-ssh-workspace/blob/main/CHANGELOG.md) | Changelog: additions, fixes and changes per version |
@@ -479,3 +341,8 @@ Explicitly **not supported**:
 <sub>SSH distance, local feel.</sub>
 
 </div>
+
+
+
+
+

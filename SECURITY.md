@@ -6,7 +6,7 @@
 
 请**不要**开公开 issue。用 GitHub 的私有漏洞报告：
 
-<https://github.com/siqyka/dsh-ssh-workspace/security/advisories/new>
+<https://github.com/InitializeQwQ/dsh-ssh-workspace/security/advisories/new>
 
 或直接邮件联系仓库所有者（见 `package.json` 的 `author`）。
 
@@ -24,8 +24,8 @@
 
 | 项 | 位置 | 保护 |
 | --- | --- | --- |
-| 主机清单（别名、地址、端口、用户名、认证方式） | `$DSH_HOME/dsh-ssh.json` | 明文。不是秘密，但会暴露你的网络拓扑 |
-| 密码、私钥口令 | 同上，`enc:v1:` 前缀的值 | AES-256-GCM，密钥在 `$DSH_HOME/dsh-ssh.key` |
+| 主机清单（别名、地址、端口、用户名、认证方式） | `$DSH_HOME/dsh-ssh-workspace/dsh-ssh.json`（旧版 `$DSH_HOME/dsh-ssh.json`，仍可读并迁移） | 明文。不是秘密，但会暴露你的网络拓扑 |
+| 密码、私钥口令 | 同上，`enc:v1:` 前缀的值 | AES-256-GCM，密钥在 `$DSH_HOME/dsh-ssh-workspace/dsh-ssh.key`（旧密钥仍可读） |
 | 该密钥文件 | `dsh-ssh.key` | 文件权限 `0600`、目录 `0700`（尽力而为；Windows 上不强制） |
 
 要点：
@@ -60,7 +60,7 @@
 以下行为是有意为之，报告前请先确认不属于这些：
 
 - **远端命令以远端登录用户的完整权限运行。** 本机沙箱无法限制远端进程，所以「仅可查看」会话下插件**拒绝执行**而不是「围栏执行」。这是设计取舍，见 [docs/architecture.md](./docs/architecture.md)。
-- **`~/.ssh/config` 里 `PasswordAuthentication` 之类的开关不被解析。** 插件只取主机名、端口、用户、`IdentityFile`、`ProxyJump`（不支持）等字段，其余交给 ssh2 的默认策略。
+- **`~/.ssh/config` 里 `PasswordAuthentication` 之类的开关不被解析。** 插件只取主机名、端口、用户、`IdentityFile`、`ProxyJump`（已支持：按 `ssh -J` 逐跳建链，最多 8 跳）等字段，其余交给 ssh2 的默认策略。`ProxyCommand` 不支持，会被明确拒绝。
 - **`known_hosts` 不被读取。** 本插件维护自己的指纹记录，与 OpenSSH 的 `known_hosts` 是两套。
 - **读取远端文件会经过本机内存。** 大文件按块流式传输，但内容仍在本机进程中解密拼接。
 

@@ -27,7 +27,9 @@
 import path from 'node:path'
 import { fileURLToPath, pathToFileURL } from 'node:url'
 
-// `lib/peers.js` searches `DSH_PEER_ROOT`; `run.mjs` supplies the root it built
+import { createHost } from './support/plugin-host.mjs'
+
+// `lib/core/peers.js` searches `DSH_PEER_ROOT`; `run.mjs` supplies the root it built
 // as `DSH_CORE_ROOT`. Bridge them before the first `lib/` import, because
 // `remote-fs.js` resolves its peers at module load. Every peer-consuming suite
 // does the same thing for the same reason.
@@ -49,13 +51,13 @@ function check (name, condition, detail) {
 
 console.log(`\n=== tool result conformance (${pluginRoot}) ===\n`)
 
-const { workspaceTools, defineTool, drainProjectionDrops } = await import(pathToFileURL(path.join(pluginRoot, 'lib/tools.js')).href)
-const { SshWorkspaceEngine } = await import(pathToFileURL(path.join(pluginRoot, 'lib/engine.js')).href)
-const { RemoteFileSystem } = await import(pathToFileURL(path.join(pluginRoot, 'lib/remote-fs.js')).href)
-const { Diagnostics } = await import(pathToFileURL(path.join(pluginRoot, 'lib/diagnostics.js')).href)
-const { CommandAudit } = await import(pathToFileURL(path.join(pluginRoot, 'lib/audit.js')).href)
-const { ShellManager } = await import(pathToFileURL(path.join(pluginRoot, 'lib/shell.js')).href)
-const { projectValue, validateValue } = await import(pathToFileURL(path.join(pluginRoot, 'lib/tool-schema.js')).href)
+const { workspaceTools, defineTool, drainProjectionDrops } = await import(pathToFileURL(path.join(pluginRoot, 'lib/surface/tools.js')).href)
+const { SshWorkspaceEngine } = await import(pathToFileURL(path.join(pluginRoot, 'lib/engine/engine.js')).href)
+const { RemoteFileSystem } = await import(pathToFileURL(path.join(pluginRoot, 'lib/fs/remote-fs.js')).href)
+const { Diagnostics } = await import(pathToFileURL(path.join(pluginRoot, 'lib/core/diagnostics.js')).href)
+const { CommandAudit } = await import(pathToFileURL(path.join(pluginRoot, 'lib/engine/engine.js')).href)
+const { ShellManager } = await import(pathToFileURL(path.join(pluginRoot, 'lib/surface/shell.js')).href)
+const { projectValue, validateValue } = await import(pathToFileURL(path.join(pluginRoot, 'lib/core/tool-schema.js')).href)
 
 // ---------------------------------------------------------------------------
 // A store whose listing() returns rows with EVERY field the real HostStore
@@ -178,7 +180,7 @@ shells.starts.set('prod-db-01\u0000default', { cwd: '/srv/app', reopens: 2 })
 // makes `startedIn` unknowable.
 shells.shells.set('bastion\u0000scratch', { alive: false })
 
-const ctx = { get: () => undefined, config: {} }
+const ctx = createHost({ config: {} }).ctx
 const tools = workspaceTools(ctx, engine, router, forwards, shells, reverseForwards)
 
 // ---------------------------------------------------------------------------
@@ -190,7 +192,7 @@ const byName = new Map(tools.map(tool => [tool.name, tool]))
  * Execute one tool and assert its result conforms, reporting drops as failures.
  *
  * The important assertion is the FIRST one, and it is not derived from the value
- * the test receives: `lib/tools.js` projects every result before returning it, so
+ * the test receives: `lib/surface/tools.js` projects every result before returning it, so
  * re-projecting that value would find zero drops by construction and prove
  * nothing. What the test reads instead is the wrapper's own record of what it
  * had to discard. A field the schema forgot therefore fails here even though the
@@ -293,6 +295,23 @@ console.log('\n[ssh_workspace_status: real ring and pool shapes]')
 }
 
 await conforms('ssh_workspace_status', {}, 'connected and broken hosts')
+
+// The bundle and the diagnosis used to gather the world separately: two
+// snapshots moments apart in one reply. One listing call is the observable
+// contract; the provenance must describe that same instant.
+{
+  let listingCalls = 0
+  const original = store.listing
+  store.listing = () => { listingCalls += 1; return original() }
+  const value = await byName.get('ssh_workspace_status').execute({}, {})
+  store.listing = original
+  check('status gathers the world exactly once', listingCalls === 1, String(listingCalls))
+  check('...and carries provenance for the cached sections',
+    value.provenance?.capabilities?.kind === 'live' && typeof value.provenance?.connections?.at === 'number',
+    JSON.stringify(value.provenance))
+  check('...even though both the bundle and the diagnosis rendered it',
+    typeof value.supportBundle === 'string' && typeof value.diagnosis?.text === 'string')
+}
 
 console.log('\n[ssh_workspace_unmount / enable: failure paths]')
 await conforms('ssh_workspace_unmount', { workspacePath: 'ssh://prod-db-01/srv/app' }, 'detach')

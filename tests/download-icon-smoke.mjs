@@ -10,7 +10,7 @@
  * other verb, so a copy or delete row cannot be mistaken for a file-type row.
  *
  * Source greps alone would pass on a drawing that never renders, so this suite
- * lifts the shipped icon factory out of `lib/client.js`, runs it against a
+ * lifts the shipped icon factory out of `lib/client/client.js`, runs it against a
  * minimal React double, and asserts on the tree it actually builds: viewBox,
  * stroke style, the three tray paths, the ring's arc length for a known
  * percentage, the spinning arc for an unknown one, and the clamp that keeps a
@@ -20,12 +20,15 @@
  * Run: node tests/download-icon-smoke.mjs
  */
 
-import { readFileSync } from 'node:fs'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
+import { clientPartSource, clientRegion, clientSource } from './support/client-source.mjs'
 
 const here = path.dirname(fileURLToPath(import.meta.url))
-const source = readFileSync(path.join(here, '..', 'lib', 'client.js'), 'utf8')
+const pluginRoot = path.resolve(here, '..')
+const source = clientSource(pluginRoot)
+const dialogsSource = clientPartSource(pluginRoot, 'client.dialogs.js')
+const iconsPart = clientPartSource(pluginRoot, 'client.icons.js')
 
 let passed = 0
 const failures = []
@@ -47,21 +50,31 @@ console.log('\n=== download icon smoke ===\n')
  * A missing marker throws instead of slicing an empty string: a suite that
  * asserts on `''` passes exactly the checks whose whole point was that the
  * shipped code contains something.
+ *
+ * @param {string} startMarker - text the region starts at.
+ * @param {string} endMarker - text that follows the region.
+ * @param {string} label - what the region is, for the error message.
+ * @param {string} [text] - the source to slice; defaults to the whole client half.
+ * @returns {string} the region.
  */
-function sliceBetween (startMarker, endMarker, label) {
-  const start = source.indexOf(startMarker)
-  if (start < 0) throw new Error(`client.js no longer marks ${label} (start)`)
-  const end = source.indexOf(endMarker, start + startMarker.length)
-  if (end < 0) throw new Error(`client.js no longer marks ${label} (end)`)
-  return source.slice(start, end)
+function sliceBetween (startMarker, endMarker, label, text = source) {
+  const start = text.indexOf(startMarker)
+  if (start < 0) throw new Error(`the client half no longer marks ${label} (start)`)
+  const end = text.indexOf(endMarker, start + startMarker.length)
+  if (end < 0) throw new Error(`the client half no longer marks ${label} (end)`)
+  return text.slice(start, end)
 }
 
 // ---- the shipped icon factory, driven for real ------------------------------
 
+// The glyphs live in their own chunk now (they are awaited in `apply`), so the
+// factory is lifted from there. Slicing the concatenation would run past the end
+// of that file into the next part and build an uncompilable string.
 const iconsSource = sliceBetween(
   '    const TRAY_BASE_PATH',
-  '    // =========================================================================\n    // Host card',
+  '    exports.REMOTE_MARK_VIEWBOX = REMOTE_MARK_VIEWBOX',
   'the tray mark icons',
+  iconsPart,
 )
 
 /** The smallest React that this factory touches: createElement and nothing else. */
@@ -163,36 +176,43 @@ const findDownloadItemFor = new Function(`${matcherMatch?.[0] ?? ''}\n return do
 
 const queueOf = (...items) => ({ items })
 const itemOf = (overrides) => ({
-  id: 't', direction: 'download', alias: 'word', remotePath: '/home/u/src', name: 'src',
+  id: 't', direction: 'download', alias: 'web', remotePath: '/home/u/src', name: 'src',
   status: 'running', bytesTotal: null, ...overrides,
 })
 
-check('an absent queue is not an error', findDownloadItemFor(null, 'word', '/home/u/src') === null &&
-  findDownloadItemFor({}, 'word', '/home/u/src') === null)
+check('an absent queue is not an error', findDownloadItemFor(null, 'web', '/home/u/src') === null &&
+  findDownloadItemFor({}, 'web', '/home/u/src') === null)
 check('the active download for that path is found',
-  findDownloadItemFor(queueOf(itemOf({})), 'word', '/home/u/src')?.status === 'running')
+  findDownloadItemFor(queueOf(itemOf({})), 'web', '/home/u/src')?.status === 'running')
 check('...but an upload of the same path is not it',
-  findDownloadItemFor(queueOf(itemOf({ direction: 'upload' })), 'word', '/home/u/src') === null)
+  findDownloadItemFor(queueOf(itemOf({ direction: 'upload' })), 'web', '/home/u/src') === null)
 check('...nor is a download from another host',
-  findDownloadItemFor(queueOf(itemOf({ alias: 'qiyk' })), 'word', '/home/u/src') === null)
+  findDownloadItemFor(queueOf(itemOf({ alias: 'dev' })), 'web', '/home/u/src') === null)
 check('...nor is a sibling path on the same host',
-  findDownloadItemFor(queueOf(itemOf({ remotePath: '/home/u/src2' })), 'word', '/home/u/src') === null)
+  findDownloadItemFor(queueOf(itemOf({ remotePath: '/home/u/src2' })), 'web', '/home/u/src') === null)
 check('a settled row gives its control back',
   ['done', 'failed', 'cancelled'].every(status =>
-    findDownloadItemFor(queueOf(itemOf({ status })), 'word', '/home/u/src') === null),
+    findDownloadItemFor(queueOf(itemOf({ status })), 'web', '/home/u/src') === null),
   'a finished transfer still holds the row in progress state')
 check('a retried transfer is the one the row reflects, not the stale one',
-  findDownloadItemFor(queueOf(itemOf({ id: 'old' }), itemOf({ id: 'new', status: 'queued' })), 'word', '/home/u/src')?.id === 'new')
+  findDownloadItemFor(queueOf(itemOf({ id: 'old' }), itemOf({ id: 'new', status: 'queued' })), 'web', '/home/u/src')?.id === 'new')
 check('a queued download counts as in progress',
-  findDownloadItemFor(queueOf(itemOf({ status: 'queued' })), 'word', '/home/u/src')?.status === 'queued')
+  findDownloadItemFor(queueOf(itemOf({ status: 'queued' })), 'web', '/home/u/src')?.status === 'queued')
 
 // ---- the row menu's DOM icon builder ---------------------------------------
 
-const menuSource = sliceBetween(
-  '    const MENU_GLYPH_PATHS = {',
-  '    /** A hairline rule between the reference action and the transfer actions. */',
-  'the row-menu icon builder',
-)
+// `createMenuIcon` reads `MENU_GLYPH_PATHS`, which moved to the kernel chunk, so
+// the region is resolved with its closure instead of sliced thin. The table and
+// the document are injected, so they are excluded from the resolution.
+const menuSource = clientRegion(pluginRoot, {
+  start: '    /**\n     * One distinct mark per row-menu verb',
+  end: '    function createTransferItem (',
+  // The glyph table used to sit directly above this function; the layer cut put
+  // it in the kernel chunk, so it is resolved as a dependency instead of being
+  // assumed adjacent.
+  exclude: ['document', 'TRAY_ARROW_PATHS', 'React', 'createPortal', 'jsx', 'jsxs', 'Fragment'],
+})
+if (menuSource === '') throw new Error('the client half no longer marks the row-menu icon builder')
 
 function makeDocumentDouble () {
   function makeElement (tagName) {
@@ -212,7 +232,7 @@ const menuIcons = new Function('document', 'TRAY_ARROW_PATHS', `${menuSource}\n 
 const makeMenuIcon = menuIcons.createMenuIcon
 
 const drawPaths = svg => svg.children.map(child => child.getAttribute('d')).join('|')
-const menuActionKinds = ['addToTask', 'copy', 'rename', 'delete', 'newFolder']
+const menuActionKinds = ['addToTask', 'copy', 'rename', 'delete', 'newFolder', 'newFile']
 for (const kind of menuActionKinds) {
   check(`the menu draws the ${kind} mark for that action`,
     drawPaths(makeMenuIcon(kind)) === menuIcons.MENU_GLYPH_PATHS[kind].join('|'),
@@ -222,12 +242,12 @@ check('the menu still draws the download mark for a download action',
   drawPaths(makeMenuIcon('download')) === icons.TRAY_ARROW_PATHS.download.join('|'))
 check('...and the upload mark for an upload action',
   drawPaths(makeMenuIcon('upload')) === icons.TRAY_ARROW_PATHS.upload.join('|'))
-check('the seven row-menu verbs draw seven different marks',
+check('the eight row-menu verbs draw eight different marks',
   new Set([
     ...menuActionKinds.map(kind => menuIcons.MENU_GLYPH_PATHS[kind].join('|')),
     icons.TRAY_ARROW_PATHS.download.join('|'),
     icons.TRAY_ARROW_PATHS.upload.join('|'),
-  ]).size === 7 &&
+  ]).size === 8 &&
     !menuActionKinds.some(kind => menuIcons.MENU_GLYPH_PATHS[kind].join('|') === menuIcons.MENU_GLYPH_PATHS.file.join('|')),
   'two verbs still share one drawing')
 check('an unnamed action still falls back to the file mark, not an empty icon',
@@ -244,11 +264,13 @@ const code = source
 check('no download arrow character is rendered anywhere any more',
   !/children:\s*'↓'/u.test(code) && !/children:\s*'↑'/u.test(code),
   'a text glyph survived beside the drawn mark')
-const dialog = sliceBetween(
-  '    function DirectoryBrowser',
-  '    // =========================================================================\n    // Diagnostic report dialog',
-  'the browse-only directory dialog',
-)
+// The directory browser now lives in its own chunk. The claim is about that
+// component, not about which file holds it, so it is sliced from the chunk.
+const dialogStart = dialogsSource.indexOf('function DirectoryBrowser')
+if (dialogStart < 0) throw new Error('client.dialogs.js no longer defines DirectoryBrowser()')
+const dialogEnd = dialogsSource.indexOf('// Diagnostic report dialog', dialogStart)
+if (dialogEnd < 0) throw new Error('client.dialogs.js no longer marks the diagnostic report dialog')
+const dialog = dialogsSource.slice(dialogStart, dialogEnd)
 check('the browse-only listing shows no download mark or progress ring',
   !/DownloadIcon|TransferProgressIcon|downloadQueueItemFor|queueItemPercent/u.test(dialog),
   'a row kept a transfer control the dialog no longer owns')
@@ -262,8 +284,8 @@ check('the two directions keep their own marks in the queue column',
   /item\.direction === 'upload'\n\s*\? React\.createElement\(UploadIcon\)/u.test(code) &&
     /React\.createElement\(DownloadIcon\),/u.test(code))
 const rowMenu = sliceBetween(
-  '    function openTaskMenu (ctx, absPath, isDir, root, x, y, sessionId, selection) {',
-  '    /**\n     * The local blank-space menu',
+  '    function rowMenuModel ({ ctx, absPath, isDir, root, sessionId, selection, policy = null }) {',
+  '    /**\n     * The blank-area menu as data',
   'the row-menu action list',
 )
 const menuGlyphs = [...rowMenu.matchAll(/glyph:\s*'([^']+)'/gu)].map(match => match[1]).sort()
@@ -271,8 +293,8 @@ const menuGlyphs = [...rowMenu.matchAll(/glyph:\s*'([^']+)'/gu)].map(match => ma
 // "download the whole directory", because the scope is stated by the
 // destination dialog rather than by a second glyph with the same meaning.
 check('every row-menu action names a glyph instead of inheriting the row type',
-  (rowMenu.match(/createTransferItem\(\{/gu) ?? []).length === 7 &&
-    menuGlyphs.join('|') === ['addToTask', 'copy', 'delete', 'download', 'newFolder', 'rename', 'upload'].join('|'),
+  (rowMenu.match(/id: '/gu) ?? []).length === 8 &&
+    menuGlyphs.join('|') === ['addToTask', 'copy', 'delete', 'download', 'newFile', 'newFolder', 'rename', 'upload'].join('|'),
   `row-menu glyphs: ${menuGlyphs.join(', ')}`)
 
 // ---- the Files-panel entry -------------------------------------------------
@@ -299,22 +321,26 @@ check('...and naming the count in its accessible label, since the mark cannot pr
   /t\('queue\.openCount', \{ count: activeCount \}\)/u.test(trigger) &&
     /title: label,/u.test(trigger) && /'aria-label': label,/u.test(trigger))
 check('the idle entry is an icon seat, not a text pill',
-  /\.sshwsp-fileaction-queue \{ gap: 0; padding: 0 6px; color: var\(--dsw-alias-label-primary, #e0e0e0\); \}/u.test(source))
+  /\.sshwsp-fileaction-queue \{ gap: 0; padding: 0 6px; color: var\(--sshwsp-text\); \}/u.test(source))
 check('...while an active entry keeps its blue on hover instead of becoming a generic label',
-  /\.sshwsp-fileaction-queue-active:hover \{ color: var\(--dsw-alias-button-info-fill, #4a9eff\); \}/u.test(source))
+  /\.sshwsp-fileaction-queue-active:hover \{ color: var\(--sshwsp-accent\); \}/u.test(source))
 
 check('the icon column is no longer a monospace text column',
-  /\.sshwsp-queueicon \{ flex: 0 0 auto; display: inline-flex; align-items: center; width: 16px; color: var\(--dsw-alias-label-secondary, #999\); \}/u.test(source) &&
+  /\.sshwsp-queueicon \{ flex: 0 0 auto; display: inline-flex; align-items: center; width: 16px; color: var\(--sshwsp-muted\); \}/u.test(source) &&
     !/\.sshwsp-queueicon \{[\s\S]{0,200}monospace/u.test(source))
 check('the ring track borrows the queue bar\'s hue family, not a fourth colour',
-  /\.sshwsp-dlring-track \{ stroke: color-mix\(in srgb, var\(--dsw-alias-label-tertiary, #888\) 55%, transparent\); \}/u.test(source))
+  /\.sshwsp-dlring-track \{ stroke: color-mix\(in srgb, var\(--sshwsp-faint\) 55%, transparent\); \}/u.test(source))
 check('the arc starts at twelve o’clock and spins from there',
   /\.sshwsp-dlring-arc \{ transform-box: view-box; transform-origin: 50% 50%; transform: rotate\(-90deg\); \}/u.test(source) &&
     /\.sshwsp-dlring-live \.sshwsp-dlring-arc \{ animation: sshwsp-dlring-spin 1\.1s linear infinite; \}/u.test(source))
 check('reduced motion stops the spinning arc instead of speeding it up',
   /\.sshwsp-dlring-live \.sshwsp-dlring-arc \{ animation: none; \}/u.test(source))
-check('a busy button keeps its ring at full opacity',
-  /\.sshwsp-icon-btn-busy:disabled \{ opacity: 1; cursor: default; \}/u.test(source))
+// This rule was removed rather than kept: nothing ever added the class, so
+// the assertion protected a rule no element could reach. A busy button is
+// reported by the progress ring now, not by holding its opacity against
+// :disabled.
+check('the unreachable busy-button rule is gone',
+  !source.includes('sshwsp-icon-btn-busy'))
 
 const removedLabels = ['browser.download', 'browser.downloadDir', 'browser.downloading',
   'browser.upload', 'browser.uploading', 'browser.uploadBlocked', 'browser.uploadBlockedNote']
